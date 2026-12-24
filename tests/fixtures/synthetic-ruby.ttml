@@ -1,0 +1,31 @@
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:tts="http://www.w3.org/ns/ttml#styling"
+    xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+    xml:lang="ja">
+    <head>
+        <metadata>
+            <ttm:agent type="person" xml:id="v1" />
+        </metadata>
+    </head>
+    <body dur="00:05.000">
+        <div begin="00:01.000" end="00:03.000">
+            <p begin="00:01.000" end="00:03.000" itunes:key="L1" ttm:agent="v1">
+                <span begin="00:01.000" end="00:01.500">青い</span>
+                <span tts:ruby="container">
+                    <span tts:ruby="base">空</span>
+                    <span tts:ruby="textContainer">
+                        <span tts:ruby="text" begin="00:01.600" end="00:01.900">そ</span>
+                        <span tts:ruby="text" begin="00:01.900" end="00:02.200">ら</span>
+                    </span>
+                </span>
+                <span tts:ruby="container">
+                    <span tts:ruby="base">へ</span>
+                    <span tts:ruby="textContainer">
+                        <span tts:ruby="text" begin="00:02.300" end="00:02.600">へ</span>
+                    </span>
+                </span>
+            </p>
+        </div>
+    </body>
+</tt>

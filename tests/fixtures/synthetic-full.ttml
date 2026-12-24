@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+    xmlns:amll="http://www.example.com/ns/amll"
+    xml:lang="ja"
+    itunes:timing="Word">
+    <head>
+        <metadata>
+            <ttm:title>Synthetic Suite Song</ttm:title>
+            <ttm:agent type="person" xml:id="v1">
+                <ttm:name type="full">Singer One</ttm:name>
+            </ttm:agent>
+            <ttm:agent type="person" xml:id="v2">
+                <ttm:name type="full">Singer Two</ttm:name>
+            </ttm:agent>
+            <ttm:agent type="group" xml:id="v1000">
+                <ttm:name type="full">All Together</ttm:name>
+            </ttm:agent>
+            <amll:meta key="musicName" value="合成テスト曲" />
+            <amll:meta key="artists" value="Singer One" />
+            <amll:meta key="artists" value="Singer Two" />
+            <amll:meta key="artists" value="Singer One" />
+            <amll:meta key="album" value="Synthetic Album" />
+            <amll:meta key="isrc" value="ZZXX02600001" />
+            <amll:meta key="appleMusicId" value="444" />
+            <amll:meta key="ncmMusicId" value="111" />
+            <amll:meta key="spotifyId" value="333" />
+            <amll:meta key="qqMusicId" value="222" />
+            <amll:meta key="ttmlAuthorGithub" value="90001" />
+            <amll:meta key="ttmlAuthorGithubLogin" value="SynthAuthor" />
+            <amll:meta key="customKey" value="customA" />
+            <amll:meta key="customKey" value="customB" />
+            <amll:meta key="customKey" value="customA" />
+            <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+                <songwriters>
+                    <songwriter>Writer Alpha</songwriter>
+                    <songwriter>Writer Beta</songwriter>
+                </songwriters>
+                <translations>
+                    <translation type="replacement" xml:lang="zh-Hans">
+                        <text for="L1">替换歌词一</text>
+                    </translation>
+                    <translation type="subtitle" xml:lang="en-US">
+                        <text for="L1">First synthetic line</text>
+                        <text for="L2">Second synthetic line</text>
+                        <text for="L3">Chorus line <span ttm:role="x-bg">(echo translation)</span></text>
+                    </translation>
+                    <translation type="subtitle" xml:lang="zh-Hans-CN">
+                        <text for="L1">第一句合成歌词</text>
+                        <text for="L2">第二句合成歌词</text>
+                        <text for="L3">合唱句子 <span ttm:role="x-bg">（和声中文）</span></text>
+                    </translation>
+                </translations>
+                <transliterations>
+                    <transliteration xml:lang="ja-Latn">
+                        <text for="L1">
+                            <span begin="00:01.000" end="00:01.400">Hi</span>
+                            <span begin="00:01.400" end="00:01.800">ka </span>
+                            <span begin="00:02.000" end="00:02.500">ri</span>
+                        </text>
+                        <text for="L3">
+                            <span begin="00:10.000" end="00:10.600">Ko</span>
+                            <span begin="00:10.600" end="00:11.000">e</span>
+                            <span ttm:role="x-bg">
+                                <span begin="00:11.200" end="00:12.000">(yaa)</span>
+                            </span>
+                        </text>
+                    </transliteration>
+                </transliterations>
+            </iTunesMetadata>
+        </metadata>
+    </head>
+    <body dur="00:20.000">
+        <div begin="00:01.000" end="00:08.000" itunes:song-part="Verse">
+            <p begin="00:01.000" end="00:03.000" itunes:key="L1" ttm:agent="v1">
+                <span begin="00:01.000" end="00:01.400" amll:obscene="true">ひ</span>
+                <span begin="00:01.400" end="00:01.800">か </span>
+                <span begin="00:02.000" end="00:02.500" amll:empty-beat="3">り</span>
+            </p>
+            <p begin="00:04.000" end="00:07.000" itunes:key="L2" ttm:agent="v2">
+                <span begin="00:04.000" end="00:04.800">Hello</span> <span begin="00:05.000" end="00:06.000">world &amp; sky</span>
+            </p>
+        </div>
+        <div begin="00:09.000" end="00:15.000" itunes:songPart="Chorus">
+            <p begin="00:10.000" end="00:12.500" itunes:key="L3" ttm:agent="v1000">
+                <span begin="00:10.000" end="00:10.600">声 </span>
+                <span begin="00:10.600" end="00:11.000">よ</span>
+                <span ttm:role="x-bg" begin="00:11.200" end="00:12.000">
+                    <span begin="00:11.200" end="00:12.000">(やあ)</span>
+                    <span ttm:role="x-translation" xml:lang="en">hey</span>
+                    <span ttm:role="x-roman" xml:lang="ja-Latn">yaa</span>
+                </span>
+            </p>
+        </div>
+    </body>
+</tt>

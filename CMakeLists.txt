@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+project(amll_parser VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(amll_parser INTERFACE)
+add_library(amll_parser::amll_parser ALIAS amll_parser)
+target_include_directories(amll_parser INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(amll_parser INTERFACE cxx_std_20)
+
+option(AMLL_PARSER_BUILD_TESTS "Build amll_parser unit tests" ON)
+if (AMLL_PARSER_BUILD_TESTS)
+    enable_testing()
+    add_executable(amll_parser_test tests/amll_parser_test.cpp)
+    target_link_libraries(amll_parser_test PRIVATE amll_parser::amll_parser)
+    target_compile_definitions(amll_parser_test PRIVATE
+        AMLL_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    if (MSVC)
+        target_compile_options(amll_parser_test PRIVATE /W4 /utf-8 /permissive- /Zc:__cplusplus)
+    else ()
+        target_compile_options(amll_parser_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif ()
+    add_test(NAME amll_parser_test COMMAND amll_parser_test)
+endif ()
