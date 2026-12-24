@@ -1,4 +1,4 @@
-# amll-parser
+# AMLL-Parser
 
 零外部依赖的 C++20 单头文件 AMLL-TTML 歌词解析库（MIT License）。
 
@@ -58,7 +58,7 @@ auto amll = amll_parser::to_amll_lyrics(*doc, {
 ### 核心函数
 
 | 函数 / 类型 | 说明 |
-|---|---|
+| --- | --- |
 | `parse_ttml_document(xml, ParseOptions)` | 解析 TTML 文档为 `Result<TtmlResult>` |
 | `to_amll_lyrics(TtmlResult, ToAmllOptions)` | 将 `TtmlResult` 转换为 `AmllResult`（含对唱判定与逐字音译对齐） |
 | `parse_ttml(xml, ToAmllOptions, ParseOptions)` | 前两步的组合入口，返回 `Result<AmllResult>` |
@@ -76,7 +76,7 @@ auto amll = amll_parser::to_amll_lyrics(*doc, {
 ### `ParseOptions`
 
 | 字段 | 默认值 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `require_line_key` | `true` | 为 `true` 时忽略缺少 `itunes:key` 的 `<p>`；为 `false` 时自动分配 `__auto_<n>` |
 | `allow_ms_suffix` | `false` | 是否允许 `500ms` 形式的毫秒时间后缀 |
 | `strict_time_parsing` | `false` | 为 `false` 时非法/越界时间回退为 `0` 并写入 `TtmlResult::diagnostics`；为 `true` 时直接返回 `ErrorCode::TimeParseError` |
@@ -84,25 +84,11 @@ auto amll = amll_parser::to_amll_lyrics(*doc, {
 ### `ToAmllOptions`
 
 | 字段 | 默认值 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `translation_language` | `std::nullopt` | 指定目标译文语言（精确匹配）；未指定时取首条 |
 | `romanization_language` | `std::nullopt` | 指定目标音译语言（精确匹配）；未指定时取首条 |
 | `fallback_to_first_translation` | `true` | 指定 `translation_language` 未命中时是否回退到首条译文 |
 | `fallback_to_first_romanization` | `true` | 指定 `romanization_language` 未命中时是否回退到首条音译 |
-
-## 解析行为与支持边界
-
-- **时间解析**：纯 ASCII 十进制整数缩放解析，完全不受 `LC_NUMERIC` 影响。支持秒（`1.5s`）、可选毫秒（`500ms`，需 `allow_ms_suffix = true`）以及时钟格式（`HH:MM:SS.fff` / `MM:SS.fff` / `SS.fff`）。结果严格校验在 `[0, INT_MAX]`，拒绝负数、尾随小数点、溢出及默认模式下的 `ms` 后缀；第 4 位小数起按 `>= 5` 四舍五入。
-- **命名空间与属性匹配**：
-  - 结构标签 `head`、`body`、`div`、`p` 优先匹配 TTML 命名空间（`http://www.w3.org/ns/ttml`），兼容无命名空间文档，拒绝其他无关命名空间的同名元素。
-  - iTunes 扩展（`iTunesMetadata`、`songwriters`、`songwriter`、`translations`、`translation`、`transliterations`、`transliteration`、`text` 以及 `timing`、`key`、`song-part`、`songPart` 属性）优先匹配 `http://music.apple.com/lyric-ttml-internal` 与历史命名空间 `http://itunes.apple.com/lyric-ttml-extensions`，元素回退兼容 TTML 与空命名空间，属性回退仅兼容空命名空间，拒绝其他无关命名空间。
-  - `get_attr_compat` 按“目标命名空间 → `fallback_name` → 无命名空间 `local_name`”三级匹配，不会误取已绑定到其他无关命名空间的同名属性。
-- **多容器与嵌套 `<div>`**：合并多个 `<head>`、`<body>`、`<ttm:title>` 及多个 `<iTunesMetadata>` 下的 `songwriters` / `translations` / `transliterations` 并保序去重；`<ttm:agent>` 取首个非空 `<ttm:name>`。嵌套 `<div>` 递归处理，`song-part` / `songPart` 向下继承且可被内层覆盖；仅包含直接子 `<p>` 或不含子 `<div>` 的叶子 `<div>` 递增 `block_index`。
-- **嵌套 `<span>`**：带 `begin`/`end` 的 `<span>` 若包含内嵌带时间 `<span>`、`ttm:role`（`x-bg` / `x-translation` / `x-roman`）或 `tts:ruby="container"`，会递归解析而不是压平为单个词，确保内嵌译文/音译不会混入主词文本。
-- **多背景人声与空 `<p>`**：同一 `<p>` 内支持多个 `ttm:role="x-bg"`，全部保存在 `background_vocals` 并在 `to_amll_lyrics` 中全部输出（`background_vocal` 保持指向首条）。`text`、`words` 与 `background_vocals` 均为空的 `<p>` 会被跳过；仅含背景人声的 `<p>` 在 AMLL 输出中只产生背景行。
-- **`tts:ruby` 容错**：支持多个 `tts:ruby="base"` 拼接与直接子元素 `tts:ruby="text"`；缺失时间的 `tts:ruby="text"` 不会丢弃，优先回退到容器或父词/base 时间，否则保留为 `0..0`。
-- **属性校验**：`amll:obscene` 接受 `"true"`/`"1"`/`"false"`/`"0"`（ASCII 大小写不敏感）；`amll:empty-beat` 仅接受 `[0, INT_MAX]` 非负整数。非法值回退默认值并记录 `DiagnosticCode::InvalidAttributeValue`。
-- **XML 1.0 支持子集**：支持 UTF-8 BOM、XML 声明/PI、注释、根元素前的 DOCTYPE（跳过）、CDATA、5 个预定义实体及数字字符引用、命名空间继承、嵌套深度上限 128、基础 QName 校验、重复属性拒绝（含展开后命名空间重复）与字面 `\r\n`/`\r` 换行规范化为 `\n`。不展开自定义实体（无 XXE / 实体爆炸风险）；根元素后出现 `DOCTYPE` 会报错。
 
 ## 构建与测试
 

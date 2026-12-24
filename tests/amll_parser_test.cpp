@@ -931,7 +931,26 @@ void test_multiple_bg_and_empty_p() {
         CHECK(multi->background_vocal.has_value());
         CHECK_STR_EQ(multi->background_vocal->text, "one");
         CHECK_EQ(multi->start_time, 2000);
-        CHECK_EQ(multi->end_time, 6000);
+        CHECK_EQ(multi->end_time, 5000);
+    }
+
+    const std::string open_end_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="2s" itunes:key="OPEN">
+                    <span begin="2s" end="3s">Main</span>
+                    <span ttm:role="x-bg" begin="4s" end="6s">(two)</span>
+                </p>
+            </body>
+        </tt>
+    )";
+    auto open_res = amll_parser::parse_ttml_document(open_end_xml);
+    CHECK(open_res.has_value() && open_res->lines.size() == 1);
+    if (open_res && open_res->lines.size() == 1) {
+        CHECK_EQ(open_res->lines[0].start_time, 2000);
+        CHECK_EQ(open_res->lines[0].end_time, 6000);
     }
 
     auto amll = amll_parser::to_amll_lyrics(*res);
@@ -1085,10 +1104,37 @@ void test_ruby_tolerance_and_attr_validation() {
         CHECK_EQ(l1->words[0].ruby[0].end_time, 2000);
 
         CHECK_STR_EQ(l1->words[1].text, "空");
+        CHECK_EQ(l1->words[1].start_time, 1000);
+        CHECK_EQ(l1->words[1].end_time, 3000);
         CHECK_EQ(l1->words[1].ruby.size(), std::size_t{1});
         CHECK_STR_EQ(l1->words[1].ruby[0].text, "そら");
-        CHECK_EQ(l1->words[1].ruby[0].start_time, 0);
-        CHECK_EQ(l1->words[1].ruby[0].end_time, 0);
+        CHECK_EQ(l1->words[1].ruby[0].start_time, 1000);
+        CHECK_EQ(l1->words[1].ruby[0].end_time, 3000);
+    }
+
+    const std::string untimed_ruby_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:tts="http://www.w3.org/ns/ttml#styling"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p itunes:key="UR">
+                    <span tts:ruby="container">
+                        <span tts:ruby="base">空</span>
+                        <span tts:ruby="text">そら</span>
+                    </span>
+                </p>
+            </body>
+        </tt>
+    )";
+    auto untimed_ruby = amll_parser::parse_ttml_document(untimed_ruby_xml);
+    CHECK(untimed_ruby.has_value() && untimed_ruby->lines.size() == 1);
+    if (untimed_ruby && untimed_ruby->lines.size() == 1) {
+        CHECK_EQ(untimed_ruby->lines[0].words.size(), std::size_t{1});
+        CHECK_EQ(untimed_ruby->lines[0].words[0].start_time, 0);
+        CHECK_EQ(untimed_ruby->lines[0].words[0].end_time, 0);
+        CHECK_EQ(untimed_ruby->lines[0].words[0].ruby.size(), std::size_t{1});
+        CHECK_EQ(untimed_ruby->lines[0].words[0].ruby[0].start_time, 0);
+        CHECK_EQ(untimed_ruby->lines[0].words[0].ruby[0].end_time, 0);
     }
 
     const auto* l2 = find_line(*res, "L2");
@@ -1173,6 +1219,305 @@ void test_xml_boundaries_and_language_fallback() {
     }
 }
 
+void test_untimed_spill_and_line_breaks() {
+    const std::string xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:tts="http://www.w3.org/ns/ttml#styling"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <head>
+                <metadata>
+                    <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+                        <translations>
+                            <translation xml:lang="zh-Hans">
+                                <text for="K1">第一行<br/>第二行</text>
+                                <text for="K2" xml:space="preserve">Line1
+Line2</text>
+                                <text for="K3">Wrapped
+        line</text>
+                            </translation>
+                        </translations>
+                    </iTunesMetadata>
+                </metadata>
+            </head>
+            <body>
+                <p begin="1s" end="2s" itunes:key="K1"><span begin="1s" end="1.5s">A</span>BC<span begin="1.6s" end="2s">D</span></p>
+                <p begin="1s" end="2s" itunes:key="K2"><span begin="1s" end="1.5s">A</span>, <span begin="1.6s" end="2s">B</span></p>
+                <p begin="1s" end="2s" itunes:key="K3">Pre <span begin="1.2s" end="1.8s">Post</span></p>
+                <p begin="1s" end="3s" itunes:key="K4"><span begin="1s" end="1.5s">Hello</span><br/><span begin="1.6s" end="2s">World</span><span ttm:role="x-translation" xml:lang="zh-Hans">你好<br/>世界</span><span ttm:role="x-roman" xml:lang="ja-Latn">ni hao<br/>shi jie</span></p>
+                <p begin="1s" end="3s" itunes:key="K5"><span tts:ruby="container" begin="1s" end="2s"><span tts:ruby="base">空</span><span tts:ruby="text">そら</span></span>yo</p>
+                <p begin="1s" end="3s" itunes:key="K6">Lead <span tts:ruby="container" begin="1.5s" end="2.5s"><span tts:ruby="base">空</span><span tts:ruby="text">そら</span></span></p>
+            </body>
+        </tt>
+    )";
+    auto res = amll_parser::parse_ttml_document(xml);
+    CHECK(res.has_value());
+    if (!res) {
+        return;
+    }
+
+    auto join_words = [](const std::vector<amll_parser::Syllable>& words) {
+        std::string out;
+        for (const auto& w : words) {
+            out += w.text;
+            if (w.ends_with_space) {
+                out.push_back(' ');
+            }
+        }
+        return out;
+    };
+
+    const auto* k1 = find_line(*res, "K1");
+    CHECK(k1 != nullptr);
+    if (k1 != nullptr) {
+        CHECK_STR_EQ(k1->text, "ABCD");
+        CHECK_EQ(k1->words.size(), std::size_t{2});
+        CHECK_STR_EQ(k1->words[0].text, "ABC");
+        CHECK_STR_EQ(k1->words[1].text, "D");
+        CHECK_STR_EQ(join_words(k1->words), k1->text);
+        CHECK_EQ(k1->translations.size(), std::size_t{1});
+        CHECK_STR_EQ(k1->translations[0].text, "第一行\n第二行");
+    }
+
+    const auto* k2 = find_line(*res, "K2");
+    CHECK(k2 != nullptr);
+    if (k2 != nullptr) {
+        CHECK_STR_EQ(k2->text, "A, B");
+        CHECK_STR_EQ(join_words(k2->words), "A, B");
+        CHECK_EQ(k2->translations.size(), std::size_t{1});
+        CHECK_STR_EQ(k2->translations[0].text, "Line1\nLine2");
+    }
+
+    const auto* k3 = find_line(*res, "K3");
+    CHECK(k3 != nullptr);
+    if (k3 != nullptr) {
+        CHECK_STR_EQ(k3->text, "Pre Post");
+        CHECK_EQ(k3->words.size(), std::size_t{1});
+        CHECK_STR_EQ(k3->words[0].text, "Pre Post");
+        CHECK_EQ(k3->translations.size(), std::size_t{1});
+        CHECK_STR_EQ(k3->translations[0].text, "Wrapped line");
+    }
+
+    const auto* k4 = find_line(*res, "K4");
+    CHECK(k4 != nullptr);
+    if (k4 != nullptr) {
+        CHECK_STR_EQ(k4->text, "Hello\nWorld");
+        CHECK_STR_EQ(join_words(k4->words), "Hello\nWorld");
+        CHECK_EQ(k4->translations.size(), std::size_t{1});
+        CHECK_STR_EQ(k4->translations[0].text, "你好\n世界");
+        CHECK_EQ(k4->romanizations.size(), std::size_t{1});
+        CHECK_STR_EQ(k4->romanizations[0].text, "ni hao\nshi jie");
+    }
+
+    const auto* k5 = find_line(*res, "K5");
+    CHECK(k5 != nullptr);
+    if (k5 != nullptr) {
+        CHECK_STR_EQ(k5->text, "空yo");
+        CHECK_EQ(k5->words.size(), std::size_t{2});
+        CHECK_STR_EQ(k5->words[0].text, "空");
+        CHECK_EQ(k5->words[0].ruby.size(), std::size_t{1});
+        CHECK_STR_EQ(k5->words[1].text, "yo");
+        CHECK_EQ(k5->words[1].start_time, 2000);
+        CHECK_EQ(k5->words[1].end_time, 2000);
+    }
+
+    const auto* k6 = find_line(*res, "K6");
+    CHECK(k6 != nullptr);
+    if (k6 != nullptr) {
+        CHECK_STR_EQ(k6->text, "Lead 空");
+        CHECK_EQ(k6->words.size(), std::size_t{2});
+        CHECK_STR_EQ(k6->words[0].text, "Lead");
+        CHECK(k6->words[0].ends_with_space);
+        CHECK_STR_EQ(k6->words[1].text, "空");
+        CHECK_EQ(k6->words[1].ruby.size(), std::size_t{1});
+    }
+}
+
+void test_background_parens_unwrap() {
+    const std::string xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="1s" end="2s" itunes:key="BG1"><span ttm:role="x-bg">Hello (world)</span></p>
+                <p begin="1s" end="2s" itunes:key="BG2"><span ttm:role="x-bg">(hello)</span></p>
+                <p begin="1s" end="2s" itunes:key="BG3"><span ttm:role="x-bg">（和声）</span></p>
+                <p begin="1s" end="2s" itunes:key="BG4"><span ttm:role="x-bg">((nested))</span></p>
+                <p begin="1s" end="2s" itunes:key="BG5"><span ttm:role="x-bg">(a) (b)</span></p>
+                <p begin="1s" end="2s" itunes:key="BG6"><span ttm:role="x-bg">(<span begin="1s" end="1.5s">It</span> <span begin="1.5s" end="2s">was</span>)</span></p>
+                <p begin="1s" end="2s" itunes:key="BG7"><span ttm:role="x-bg"><span begin="1s" end="1.5s">Hello</span> <span begin="1.5s" end="2s">(world)</span></span></p>
+            </body>
+        </tt>
+    )";
+    auto res = amll_parser::parse_ttml_document(xml);
+    CHECK(res.has_value());
+    if (!res) {
+        return;
+    }
+
+    CHECK_STR_EQ(find_line(*res, "BG1")->background_vocal->text, "Hello (world)");
+    CHECK_STR_EQ(find_line(*res, "BG2")->background_vocal->text, "hello");
+    CHECK_STR_EQ(find_line(*res, "BG3")->background_vocal->text, "和声");
+    CHECK_STR_EQ(find_line(*res, "BG4")->background_vocal->text, "(nested)");
+    CHECK_STR_EQ(find_line(*res, "BG5")->background_vocal->text, "(a) (b)");
+
+    const auto* bg6 = find_line(*res, "BG6");
+    CHECK(bg6 != nullptr && bg6->background_vocal.has_value());
+    if (bg6 != nullptr && bg6->background_vocal.has_value()) {
+        CHECK_STR_EQ(bg6->background_vocal->text, "It was");
+        CHECK_EQ(bg6->background_vocal->words.size(), std::size_t{2});
+        CHECK_STR_EQ(bg6->background_vocal->words[0].text, "It");
+        CHECK_STR_EQ(bg6->background_vocal->words[1].text, "was");
+    }
+
+    const auto* bg7 = find_line(*res, "BG7");
+    CHECK(bg7 != nullptr && bg7->background_vocal.has_value());
+    if (bg7 != nullptr && bg7->background_vocal.has_value()) {
+        CHECK_STR_EQ(bg7->background_vocal->text, "Hello (world)");
+        CHECK_EQ(bg7->background_vocal->words.size(), std::size_t{2});
+        CHECK_STR_EQ(bg7->background_vocal->words[0].text, "Hello");
+        CHECK_STR_EQ(bg7->background_vocal->words[1].text, "(world)");
+    }
+}
+
+void test_xml_entities_compatibility() {
+    const std::string xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="1s" end="2s" itunes:key="E1">A&nbsp;B</p>
+                <p begin="1s" end="2s" itunes:key="E2">&copy; &mdash; &hellip;</p>
+                <p begin="1s" end="2s" itunes:key="E3">A &custom_ent; B</p>
+            </body>
+        </tt>
+    )";
+    auto res = amll_parser::parse_ttml_document(xml);
+    CHECK(res.has_value());
+    if (res) {
+        CHECK_STR_EQ(find_line(*res, "E1")->text, "A B");
+        CHECK_STR_EQ(find_line(*res, "E2")->text, "\xC2\xA9 \xE2\x80\x94 \xE2\x80\xA6");
+        CHECK_STR_EQ(find_line(*res, "E3")->text, "A &custom_ent; B");
+    }
+
+    auto bad_num = amll_parser::parse_ttml_document(R"(<tt><body><p>&#xZZ;</p></body></tt>)");
+    CHECK(!bad_num && bad_num.error().code == amll_parser::ErrorCode::XmlParseError);
+
+    auto empty_ent = amll_parser::parse_ttml_document(R"(<tt><body><p>&;</p></body></tt>)");
+    CHECK(!empty_ent && empty_ent.error().code == amll_parser::ErrorCode::XmlParseError);
+}
+
+void test_duet_undeclared_agents() {
+    const std::string v2_first_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="1s" end="2s" itunes:key="L1" ttm:agent="v2">Second first</p>
+                <p begin="2s" end="3s" itunes:key="L2" ttm:agent="v1">First flips</p>
+                <p begin="3s" end="4s" itunes:key="L3" ttm:agent="v2">Second back</p>
+            </body>
+        </tt>
+    )";
+    auto v2_res = amll_parser::parse_ttml(v2_first_xml);
+    CHECK(v2_res.has_value() && v2_res->lines.size() == 3);
+    if (v2_res && v2_res->lines.size() == 3) {
+        CHECK(v2_res->lines[0].is_duet);
+        CHECK(!v2_res->lines[1].is_duet);
+        CHECK(v2_res->lines[2].is_duet);
+    }
+
+    const std::string v1_first_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="1s" end="2s" itunes:key="L1" ttm:agent="v1">First</p>
+                <p begin="2s" end="3s" itunes:key="L2" ttm:agent="v2">Second</p>
+            </body>
+        </tt>
+    )";
+    auto v1_res = amll_parser::parse_ttml(v1_first_xml);
+    CHECK(v1_res.has_value() && v1_res->lines.size() == 2);
+    if (v1_res && v1_res->lines.size() == 2) {
+        CHECK(!v1_res->lines[0].is_duet);
+        CHECK(v1_res->lines[1].is_duet);
+    }
+}
+
+void test_timing_inheritance_and_explicit_bounds() {
+    const std::string xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:tts="http://www.w3.org/ns/ttml#styling"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="0s" end="10s" itunes:key="T1"><span begin="5s" end="8s">Hi</span></p>
+                <p begin="10s" end="20s" itunes:key="T2"><span begin="5s" end="8s">Hi</span></p>
+                <p end="10s" itunes:key="T3"><span begin="5s" end="8s">Hi</span></p>
+                <p begin="2s" itunes:key="T4"><span begin="5s" end="8s">Hi</span></p>
+                <p begin="10s" end="20s" itunes:key="T5"><span ttm:role="x-bg">(oh)</span></p>
+                <p begin="10s" end="20s" itunes:key="T6">
+                    <span tts:ruby="container">
+                        <span tts:ruby="base">漢字</span>
+                        <span tts:ruby="textContainer"><span tts:ruby="text">かんじ</span></span>
+                    </span>
+                </p>
+                <p begin="1s" end="10s" itunes:key="T7">
+                    <span tts:ruby="container" begin="1s" end="5s">
+                        <span tts:ruby="base" begin="2s" end="3s">空</span>
+                        <span tts:ruby="textContainer"><span tts:ruby="text">そら</span></span>
+                    </span>
+                </p>
+            </body>
+        </tt>
+    )";
+    auto res = amll_parser::parse_ttml_document(xml);
+    CHECK(res.has_value());
+    if (!res) {
+        return;
+    }
+
+    const auto* t1 = find_line(*res, "T1");
+    CHECK(t1 != nullptr && t1->start_time == 0 && t1->end_time == 10000);
+
+    const auto* t2 = find_line(*res, "T2");
+    CHECK(t2 != nullptr && t2->start_time == 10000 && t2->end_time == 20000);
+
+    const auto* t3 = find_line(*res, "T3");
+    CHECK(t3 != nullptr && t3->start_time == 5000 && t3->end_time == 10000);
+
+    const auto* t4 = find_line(*res, "T4");
+    CHECK(t4 != nullptr && t4->start_time == 2000 && t4->end_time == 8000);
+
+    const auto* t5 = find_line(*res, "T5");
+    CHECK(t5 != nullptr && t5->background_vocal.has_value());
+    if (t5 != nullptr && t5->background_vocal.has_value()) {
+        CHECK_EQ(t5->background_vocal->start_time, 10000);
+        CHECK_EQ(t5->background_vocal->end_time, 20000);
+        CHECK_STR_EQ(t5->background_vocal->text, "oh");
+    }
+
+    const auto* t6 = find_line(*res, "T6");
+    CHECK(t6 != nullptr && t6->words.size() == 1);
+    if (t6 != nullptr && t6->words.size() == 1) {
+        CHECK_EQ(t6->words[0].start_time, 10000);
+        CHECK_EQ(t6->words[0].end_time, 20000);
+        CHECK_EQ(t6->words[0].ruby.size(), std::size_t{1});
+        CHECK_EQ(t6->words[0].ruby[0].start_time, 10000);
+        CHECK_EQ(t6->words[0].ruby[0].end_time, 20000);
+    }
+
+    const auto* t7 = find_line(*res, "T7");
+    CHECK(t7 != nullptr && t7->words.size() == 1);
+    if (t7 != nullptr && t7->words.size() == 1) {
+        CHECK_EQ(t7->words[0].start_time, 2000);
+        CHECK_EQ(t7->words[0].end_time, 3000);
+        CHECK_EQ(t7->words[0].ruby.size(), std::size_t{1});
+        CHECK_EQ(t7->words[0].ruby[0].start_time, 2000);
+        CHECK_EQ(t7->words[0].ruby[0].end_time, 3000);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1186,6 +1531,11 @@ int main(int argc, char** argv) {
     test_namespaces_multi_containers_nested_divs();
     test_ruby_tolerance_and_attr_validation();
     test_xml_boundaries_and_language_fallback();
+    test_untimed_spill_and_line_breaks();
+    test_background_parens_unwrap();
+    test_xml_entities_compatibility();
+    test_duet_undeclared_agents();
+    test_timing_inheritance_and_explicit_bounds();
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string_view(argv[i]) == "--upstream-fixtures") {
