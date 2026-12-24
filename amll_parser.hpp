@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -31,6 +30,17 @@ enum class ErrorCode : std::uint32_t {
     Ok = 0,
     InvalidArgument,
     XmlParseError,
+    TimeParseError,
+};
+
+enum class DiagnosticCode : std::uint32_t {
+    InvalidTime,
+    InvalidAttributeValue,
+};
+
+struct Diagnostic {
+    DiagnosticCode code = DiagnosticCode::InvalidTime;
+    std::string message;
 };
 
 struct Error {
@@ -157,6 +167,7 @@ struct LyricBase {
     std::vector<SubLyricContent> translations;
     std::vector<SubLyricContent> romanizations;
     std::optional<BackgroundVocal> background_vocal;
+    std::vector<BackgroundVocal> background_vocals;
 };
 
 struct LyricLine : LyricBase {
@@ -197,11 +208,13 @@ struct Metadata {
 struct TtmlResult {
     Metadata metadata;
     std::vector<LyricLine> lines;
+    std::vector<Diagnostic> diagnostics;
 };
 
 struct ParseOptions {
     bool require_line_key = true;
     bool allow_ms_suffix = false;
+    bool strict_time_parsing = false;
 };
 
 struct AmllWordBase {
@@ -240,6 +253,8 @@ struct AmllResult {
 struct ToAmllOptions {
     std::optional<std::string> translation_language;
     std::optional<std::string> romanization_language;
+    bool fallback_to_first_translation = true;
+    bool fallback_to_first_romanization = true;
 };
 
 class DuetTracker {
@@ -275,6 +290,7 @@ namespace detail {
 inline constexpr std::string_view NS_TT = "http://www.w3.org/ns/ttml";
 inline constexpr std::string_view NS_TTM = "http://www.w3.org/ns/ttml#metadata";
 inline constexpr std::string_view NS_ITUNES = "http://music.apple.com/lyric-ttml-internal";
+inline constexpr std::string_view NS_ITUNES_LEGACY = "http://itunes.apple.com/lyric-ttml-extensions";
 inline constexpr std::string_view NS_AMLL = "http://www.example.com/ns/amll";
 inline constexpr std::string_view NS_XML = "http://www.w3.org/XML/1998/namespace";
 inline constexpr std::string_view NS_XMLNS = "http://www.w3.org/2000/xmlns/";
@@ -510,61 +526,42 @@ inline void append_raw_property(
     props.emplace_back(key, std::vector<std::string>{value});
 }
 
-inline bool parse_int_strict(std::string_view s, int& out) noexcept {
+inline bool parse_nonneg_int_strict(std::string_view s, int& out) noexcept {
     if (s.empty()) {
-        return false;
-    }
-    std::size_t i = 0;
-    bool neg = false;
-    if (s[i] == '-') {
-        neg = true;
-        ++i;
-    } else if (s[i] == '+') {
-        ++i;
-    }
-    if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) {
         return false;
     }
     std::int64_t val = 0;
-    while (i < s.size()) {
-        if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
+    constexpr std::int64_t kMaxInt = std::numeric_limits<int>::max();
+    for (char c : s) {
+        if (c < '0' || c > '9') {
             return false;
         }
-        val = val * 10 + (s[i] - '0');
-        if (val > static_cast<std::int64_t>(std::numeric_limits<int>::max()) + (neg ? 1 : 0)) {
+        val = val * 10 + (c - '0');
+        if (val > kMaxInt) {
             return false;
         }
-        ++i;
     }
-    out = neg ? static_cast<int>(-val) : static_cast<int>(val);
+    out = static_cast<int>(val);
     return true;
 }
 
-inline bool parse_nonneg_double(std::string_view s, double& out) noexcept {
-    if (s.empty()) {
+inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
         return false;
     }
-    bool saw_digit = false;
-    bool saw_dot = false;
-    for (char c : s) {
-        if (c >= '0' && c <= '9') {
-            saw_digit = true;
-        } else if (c == '.' && !saw_dot) {
-            saw_dot = true;
-        } else {
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        }
+        if (ca != cb) {
             return false;
         }
     }
-    if (!saw_digit || s.back() == '.') {
-        return false;
-    }
-    std::string buf(s);
-    char* end_ptr = nullptr;
-    const double val = std::strtod(buf.c_str(), &end_ptr);
-    if (end_ptr != buf.c_str() + buf.size() || !std::isfinite(val) || val < 0.0) {
-        return false;
-    }
-    out = val;
     return true;
 }
 
@@ -586,30 +583,104 @@ inline bool parse_all_digits(std::string_view s, std::int64_t& out) noexcept {
     return true;
 }
 
-inline int parse_time_ms(std::string_view raw, bool allow_ms_suffix) noexcept {
+inline bool parse_decimal_to_scaled_int64(std::string_view s,
+                                          int scale_pow10,
+                                          std::int64_t& out) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    constexpr std::int64_t kMaxMs = std::numeric_limits<int>::max();
+    std::int64_t scale = 1;
+    for (int i = 0; i < scale_pow10; ++i) {
+        scale *= 10;
+    }
+    const std::int64_t max_int_part = kMaxMs / scale;
+
+    std::size_t i = 0;
+    bool saw_int_digit = false;
+    std::int64_t int_part = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        saw_int_digit = true;
+        const std::int64_t digit = s[i] - '0';
+        if (int_part > (max_int_part - digit) / 10) {
+            return false;
+        }
+        int_part = int_part * 10 + digit;
+        ++i;
+    }
+
+    std::int64_t frac_part = 0;
+    bool round_up = false;
+    if (i < s.size()) {
+        if (s[i] != '.') {
+            return false;
+        }
+        ++i;
+        if (i >= s.size()) {
+            return false;
+        }
+        int frac_digits = 0;
+        while (i < s.size()) {
+            const char c = s[i++];
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            if (frac_digits < scale_pow10) {
+                frac_part = frac_part * 10 + (c - '0');
+            } else if (frac_digits == scale_pow10) {
+                round_up = (c >= '5');
+            }
+            ++frac_digits;
+        }
+        while (frac_digits < scale_pow10) {
+            frac_part *= 10;
+            ++frac_digits;
+        }
+    } else if (!saw_int_digit) {
+        return false;
+    }
+
+    if (int_part > (kMaxMs - frac_part) / scale) {
+        return false;
+    }
+    std::int64_t total = int_part * scale + frac_part;
+    if (round_up) {
+        if (total >= kMaxMs) {
+            return false;
+        }
+        ++total;
+    }
+    out = total;
+    return true;
+}
+
+inline bool try_parse_time_ms(std::string_view raw, bool allow_ms_suffix, int& out_ms) noexcept {
     const std::string clean = trim_both(raw);
     if (clean.empty()) {
-        return 0;
+        return false;
     }
-    if (allow_ms_suffix && clean.size() > 2 && clean.compare(clean.size() - 2, 2, "ms") == 0) {
-        const std::string_view num_sv(clean.data(), clean.size() - 2);
-        std::string buf(num_sv);
-        char* end_ptr = nullptr;
-        const double ms = std::strtod(buf.c_str(), &end_ptr);
-        if (buf.empty() || end_ptr != buf.c_str() + buf.size() || !std::isfinite(ms)) {
-            return 0;
+    constexpr std::int64_t kMaxMs = std::numeric_limits<int>::max();
+
+    if (clean.size() > 2 && clean.compare(clean.size() - 2, 2, "ms") == 0) {
+        if (!allow_ms_suffix) {
+            return false;
         }
-        return static_cast<int>(std::llround(ms));
+        const std::string_view num_sv(clean.data(), clean.size() - 2);
+        std::int64_t ms = 0;
+        if (!parse_decimal_to_scaled_int64(num_sv, 0, ms)) {
+            return false;
+        }
+        out_ms = static_cast<int>(ms);
+        return true;
     }
     if (clean.back() == 's') {
         const std::string_view num_sv(clean.data(), clean.size() - 1);
-        std::string buf(num_sv);
-        char* end_ptr = nullptr;
-        const double sec = std::strtod(buf.c_str(), &end_ptr);
-        if (buf.empty() || end_ptr != buf.c_str() + buf.size() || !std::isfinite(sec)) {
-            return 0;
+        std::int64_t ms = 0;
+        if (!parse_decimal_to_scaled_int64(num_sv, 3, ms)) {
+            return false;
         }
-        return static_cast<int>(std::llround(sec * 1000.0));
+        out_ms = static_cast<int>(ms);
+        return true;
     }
 
     std::vector<std::string_view> parts;
@@ -622,32 +693,49 @@ inline int parse_time_ms(std::string_view raw, bool allow_ms_suffix) noexcept {
         }
         parts.push_back(std::string_view(clean).substr(start, colon - start));
         start = colon + 1;
+        if (parts.size() >= 3) {
+            return false;
+        }
     }
     if (parts.empty() || parts.size() > 3) {
-        return 0;
+        return false;
     }
 
     std::int64_t hours = 0;
     std::int64_t minutes = 0;
-    double seconds = 0.0;
+    std::int64_t sec_ms = 0;
     if (parts.size() == 3) {
         if (!parse_all_digits(parts[0], hours) || !parse_all_digits(parts[1], minutes) ||
-            !parse_nonneg_double(parts[2], seconds)) {
-            return 0;
+            !parse_decimal_to_scaled_int64(parts[2], 3, sec_ms)) {
+            return false;
         }
     } else if (parts.size() == 2) {
-        if (!parse_all_digits(parts[0], minutes) || !parse_nonneg_double(parts[1], seconds)) {
-            return 0;
+        if (!parse_all_digits(parts[0], minutes) ||
+            !parse_decimal_to_scaled_int64(parts[1], 3, sec_ms)) {
+            return false;
         }
     } else {
-        if (!parse_nonneg_double(parts[0], seconds)) {
-            return 0;
+        if (!parse_decimal_to_scaled_int64(parts[0], 3, sec_ms)) {
+            return false;
         }
     }
 
-    const double total_seconds =
-        static_cast<double>(hours) * 3600.0 + static_cast<double>(minutes) * 60.0 + seconds;
-    return static_cast<int>(std::llround(total_seconds * 1000.0));
+    constexpr std::int64_t kMsPerHour = 3600000;
+    constexpr std::int64_t kMsPerMinute = 60000;
+    if (hours > kMaxMs / kMsPerHour) {
+        return false;
+    }
+    std::int64_t total = hours * kMsPerHour;
+    if (minutes > (kMaxMs - total) / kMsPerMinute) {
+        return false;
+    }
+    total += minutes * kMsPerMinute;
+    if (sec_ms > kMaxMs - total) {
+        return false;
+    }
+    total += sec_ms;
+    out_ms = static_cast<int>(total);
+    return true;
 }
 
 namespace xml {
@@ -696,11 +784,63 @@ inline bool is_name_stop(char c) noexcept {
     return is_xml_space(c) || c == '>' || c == '/' || c == '=' || c == '<' || c == '"' || c == '\'';
 }
 
+inline bool is_valid_qname(std::string_view name) noexcept {
+    if (name.empty()) {
+        return false;
+    }
+    const auto first = static_cast<unsigned char>(name.front());
+    if (first < 0x20U || (first >= '0' && first <= '9') || first == '-' || first == '.' ||
+        first == ':') {
+        return false;
+    }
+    if (name.back() == ':') {
+        return false;
+    }
+    int colon_count = 0;
+    for (char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20U) {
+            return false;
+        }
+        if (ch == ':') {
+            ++colon_count;
+            if (colon_count > 1) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline std::string normalize_line_endings(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+                ++i;
+            }
+            out.push_back('\n');
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
 inline bool decode_entities(std::string_view raw, std::string& out, Error& err) {
     out.clear();
     out.reserve(raw.size());
     std::size_t i = 0;
     while (i < raw.size()) {
+        if (raw[i] == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+                ++i;
+            }
+            out.push_back('\n');
+            ++i;
+            continue;
+        }
         if (raw[i] != '&') {
             out.push_back(raw[i++]);
             continue;
@@ -798,6 +938,10 @@ public:
                         return err_;
                     }
                 } else if (starts_with("<!DOCTYPE")) {
+                    if (saw_root) {
+                        return Error{ErrorCode::XmlParseError,
+                                     "Unexpected DOCTYPE declaration after root element."};
+                    }
                     if (!skip_doctype()) {
                         return err_;
                     }
@@ -922,8 +1066,8 @@ private:
         }
         ++pos_;
         const std::string_view qname = read_name();
-        if (qname.empty()) {
-            err_ = Error{ErrorCode::XmlParseError, "Empty XML element tag name."};
+        if (!is_valid_qname(qname)) {
+            err_ = Error{ErrorCode::XmlParseError, "Invalid XML element tag name."};
             return false;
         }
 
@@ -955,9 +1099,16 @@ private:
             }
 
             const std::string_view attr_name = read_name();
-            if (attr_name.empty()) {
+            if (!is_valid_qname(attr_name)) {
                 err_ = Error{ErrorCode::XmlParseError, "Malformed XML attribute name."};
                 return false;
+            }
+            for (const auto& existing : raw_attrs) {
+                if (existing.qualified_name == attr_name) {
+                    err_ = Error{ErrorCode::XmlParseError,
+                                 "Duplicate XML attribute \"" + std::string(attr_name) + "\"."};
+                    return false;
+                }
             }
             skip_ws();
             if (pos_ >= src_.size() || src_[pos_] != '=') {
@@ -1025,6 +1176,16 @@ private:
                     attr.ns_uri = found->second;
                 }
             }
+            if (attr.ns_uri != NS_XMLNS && !attr.ns_uri.empty()) {
+                for (const auto& existing : out.attrs) {
+                    if (existing.ns_uri == attr.ns_uri && existing.local_name == attr.local_name) {
+                        err_ = Error{ErrorCode::XmlParseError,
+                                     "Duplicate expanded XML attribute name \"" + attr.local_name +
+                                         "\"."};
+                        return false;
+                    }
+                }
+            }
             out.attrs.push_back(std::move(attr));
         }
 
@@ -1058,7 +1219,7 @@ private:
                 }
                 Node text_node;
                 text_node.kind = NodeKind::Text;
-                text_node.text.assign(src_.substr(pos_, end - pos_));
+                text_node.text = normalize_line_endings(src_.substr(pos_, end - pos_));
                 out.children.push_back(std::move(text_node));
                 pos_ = end + 3;
             } else if (starts_with("<?")) {
@@ -1153,6 +1314,76 @@ inline std::vector<const Node*> get_elements_by_tag_name_ns(const Node& node,
     return out;
 }
 
+inline void collect_by_tag_name_ns_or_empty(const Node& node,
+                                             std::string_view ns_uri,
+                                             std::string_view local_name,
+                                             std::vector<const Node*>& out) {
+    for (const auto& child : node.children) {
+        if (child.kind != NodeKind::Element) {
+            continue;
+        }
+        if (child.local_name == local_name && (child.ns_uri == ns_uri || child.ns_uri.empty())) {
+            out.push_back(&child);
+        }
+        collect_by_tag_name_ns_or_empty(child, ns_uri, local_name, out);
+    }
+}
+
+inline std::vector<const Node*> get_elements_by_tag_name_compat(const Node& node,
+                                                                std::string_view ns_uri,
+                                                                std::string_view local_name) {
+    std::vector<const Node*> out = get_elements_by_tag_name_ns(node, ns_uri, local_name);
+    if (out.empty()) {
+        collect_by_tag_name_ns_or_empty(node, ns_uri, local_name, out);
+    }
+    return out;
+}
+
+inline void collect_by_tag_name_itunes_ns(const Node& node,
+                                          std::string_view local_name,
+                                          std::vector<const Node*>& out) {
+    for (const auto& child : node.children) {
+        if (child.kind != NodeKind::Element) {
+            continue;
+        }
+        if (child.local_name == local_name &&
+            (child.ns_uri == NS_ITUNES || child.ns_uri == NS_ITUNES_LEGACY)) {
+            out.push_back(&child);
+        }
+        collect_by_tag_name_itunes_ns(child, local_name, out);
+    }
+}
+
+inline void collect_by_tag_name_itunes_compat(const Node& node,
+                                              std::string_view local_name,
+                                              std::vector<const Node*>& out) {
+    for (const auto& child : node.children) {
+        if (child.kind != NodeKind::Element) {
+            continue;
+        }
+        if (child.local_name == local_name &&
+            (child.ns_uri == NS_ITUNES || child.ns_uri == NS_ITUNES_LEGACY ||
+             child.ns_uri == NS_TT || child.ns_uri.empty())) {
+            out.push_back(&child);
+        }
+        collect_by_tag_name_itunes_compat(child, local_name, out);
+    }
+}
+
+inline std::vector<const Node*> get_elements_by_tag_name_itunes(const Node& node,
+                                                                std::string_view local_name) {
+    std::vector<const Node*> out;
+    collect_by_tag_name_itunes_ns(node, local_name, out);
+    if (out.empty()) {
+        collect_by_tag_name_itunes_compat(node, local_name, out);
+    }
+    return out;
+}
+
+inline bool is_tt_element(const Node& el, std::string_view local_name) noexcept {
+    return el.local_name == local_name && (el.ns_uri == NS_TT || el.ns_uri.empty());
+}
+
 inline std::optional<std::string> get_attribute(const Node& el, std::string_view qname) {
     for (const auto& attr : el.attrs) {
         if (attr.qualified_name == qname) {
@@ -1177,9 +1408,11 @@ inline std::optional<std::string> get_attr_compat(const Node& el,
                                                   std::string_view ns_uri,
                                                   std::string_view local_name,
                                                   std::string_view fallback_name = {}) {
-    if (auto ns_val = get_attribute_ns(el, ns_uri, local_name);
-        ns_val.has_value() && !ns_val->empty()) {
-        return ns_val;
+    if (!ns_uri.empty()) {
+        if (auto ns_val = get_attribute_ns(el, ns_uri, local_name);
+            ns_val.has_value() && !ns_val->empty()) {
+            return ns_val;
+        }
     }
     if (!fallback_name.empty()) {
         if (auto fb_val = get_attribute(el, fallback_name);
@@ -1188,7 +1421,24 @@ inline std::optional<std::string> get_attr_compat(const Node& el,
         }
     }
     for (const auto& attr : el.attrs) {
-        if (attr.local_name == local_name) {
+        if (attr.ns_uri.empty() && attr.local_name == local_name) {
+            return attr.value;
+        }
+    }
+    return std::nullopt;
+}
+
+inline std::optional<std::string> get_itunes_attr(const Node& el, std::string_view local_name) {
+    if (auto ns_val = get_attribute_ns(el, NS_ITUNES, local_name);
+        ns_val.has_value() && !ns_val->empty()) {
+        return ns_val;
+    }
+    if (auto legacy_val = get_attribute_ns(el, NS_ITUNES_LEGACY, local_name);
+        legacy_val.has_value() && !legacy_val->empty()) {
+        return legacy_val;
+    }
+    for (const auto& attr : el.attrs) {
+        if (attr.ns_uri.empty() && attr.local_name == local_name) {
             return attr.value;
         }
     }
@@ -1216,8 +1466,16 @@ inline std::string text_content(const Node& node) {
 struct SidecarEntry {
     std::vector<SubLyricContent> translations;
     std::vector<SubLyricContent> romanizations;
-    std::vector<SubLyricContent> bg_translations;
-    std::vector<SubLyricContent> bg_romanizations;
+    std::vector<std::pair<std::size_t, SubLyricContent>> bg_translations;
+    std::vector<std::pair<std::size_t, SubLyricContent>> bg_romanizations;
+};
+
+struct WordContext {
+    bool has_timing = false;
+    int start_time = 0;
+    int end_time = 0;
+    bool obscene = false;
+    std::optional<int> empty_beat;
 };
 
 struct ParsedState {
@@ -1225,14 +1483,14 @@ struct ParsedState {
     std::vector<Syllable> words;
     std::vector<SubLyricContent> translations;
     std::vector<SubLyricContent> romanizations;
-    std::vector<SubLyricContent> bg_translations;
-    std::vector<SubLyricContent> bg_romanizations;
-    std::optional<BackgroundVocal> background_vocal;
+    std::vector<std::pair<std::size_t, SubLyricContent>> bg_translations;
+    std::vector<std::pair<std::size_t, SubLyricContent>> bg_romanizations;
+    std::vector<BackgroundVocal> background_vocals;
 };
 
 struct ExtractedSubPair {
     std::optional<SubLyricContent> main;
-    std::optional<SubLyricContent> bg;
+    std::vector<SubLyricContent> bgs;
 };
 
 class TtmlDocParser {
@@ -1253,13 +1511,16 @@ public:
         TtmlResult result;
         std::unordered_map<std::string, SidecarEntry> sidecar;
         parse_head(doc, result.metadata, sidecar);
+        if (fatal_error_.has_value()) {
+            return *fatal_error_;
+        }
 
         if (const xml::Node* root = xml::document_element(doc)) {
             if (auto lang = xml::get_attr_compat(*root, NS_XML, "lang");
                 lang.has_value() && !lang->empty()) {
                 result.metadata.language = *lang;
             }
-            if (auto timing = xml::get_attr_compat(*root, NS_ITUNES, "timing");
+            if (auto timing = xml::get_itunes_attr(*root, "timing");
                 timing.has_value()) {
                 if (*timing == "Word") {
                     result.metadata.timing_mode = TimingMode::Word;
@@ -1270,22 +1531,87 @@ public:
         }
 
         parse_body(doc, result, sidecar);
+        if (fatal_error_.has_value()) {
+            return *fatal_error_;
+        }
 
         if (result.metadata.timing_mode == TimingMode::Unknown) {
             result.metadata.timing_mode = infer_timing_mode(result.lines);
         }
 
+        result.diagnostics = std::move(diagnostics_);
         return result;
     }
 
 private:
     ParseOptions options_;
     int auto_line_id_ = 0;
+    std::vector<Diagnostic> diagnostics_;
+    std::optional<Error> fatal_error_;
+
+    bool parse_time_attr(std::string_view raw, std::string_view attr_name, int& out_ms) {
+        if (try_parse_time_ms(raw, options_.allow_ms_suffix, out_ms)) {
+            return true;
+        }
+        out_ms = 0;
+        std::string msg = "Invalid time value \"" + std::string(raw) + "\" in attribute \"" +
+                          std::string(attr_name) + "\".";
+        diagnostics_.push_back(Diagnostic{DiagnosticCode::InvalidTime, msg});
+        if (options_.strict_time_parsing && !fatal_error_.has_value()) {
+            fatal_error_ = Error{ErrorCode::TimeParseError, std::move(msg)};
+        }
+        return false;
+    }
+
+    bool parse_obscene_attr(const xml::Node& el) {
+        const auto raw = xml::get_attr_compat(el, NS_AMLL, "obscene", "amll:obscene");
+        if (!raw.has_value()) {
+            return false;
+        }
+        const std::string clean = trim_both(*raw);
+        if (clean.empty()) {
+            return false;
+        }
+        if (ascii_iequals(clean, "true") || clean == "1") {
+            return true;
+        }
+        if (ascii_iequals(clean, "false") || clean == "0") {
+            return false;
+        }
+        diagnostics_.push_back(
+            Diagnostic{DiagnosticCode::InvalidAttributeValue,
+                       "Invalid amll:obscene value \"" + clean + "\"."});
+        return false;
+    }
+
+    std::optional<int> parse_empty_beat_attr(const xml::Node& el) {
+        const auto raw = xml::get_attr_compat(el, NS_AMLL, "empty-beat", "amll:empty-beat");
+        if (!raw.has_value()) {
+            return std::nullopt;
+        }
+        const std::string clean = trim_both(*raw);
+        if (clean.empty()) {
+            return std::nullopt;
+        }
+        int parsed = 0;
+        if (!parse_nonneg_int_strict(clean, parsed)) {
+            diagnostics_.push_back(
+                Diagnostic{DiagnosticCode::InvalidAttributeValue,
+                           "Invalid amll:empty-beat value \"" + clean + "\"."});
+            return std::nullopt;
+        }
+        return parsed;
+    }
 
     static TimingMode infer_timing_mode(const std::vector<LyricLine>& lines) noexcept {
         for (const auto& line : lines) {
             if (line.words.size() > 1) {
                 return TimingMode::Word;
+            }
+            for (const auto& bg : line.background_vocals) {
+                if (bg.words.size() > 1) {
+                    return TimingMode::Word;
+                }
             }
             if (line.background_vocal.has_value() && line.background_vocal->words.size() > 1) {
                 return TimingMode::Word;
@@ -1319,21 +1645,22 @@ private:
     void parse_head(const xml::Node& doc,
                     Metadata& meta,
                     std::unordered_map<std::string, SidecarEntry>& sidecar) {
-        const auto heads = xml::get_elements_by_tag_name(doc, "head");
+        const auto heads = xml::get_elements_by_tag_name_compat(doc, NS_TT, "head");
         if (heads.empty()) {
             return;
         }
-        const xml::Node& head = *heads.front();
-        parse_ttm_elements(head, meta);
-        parse_amll_meta(head, meta);
-        parse_itunes_extensions(head, meta, sidecar);
+        for (const xml::Node* head : heads) {
+            parse_ttm_elements(*head, meta);
+            parse_amll_meta(*head, meta);
+            parse_itunes_extensions(*head, meta, sidecar);
+        }
         deduplicate_metadata(meta);
     }
 
     static void parse_ttm_elements(const xml::Node& head, Metadata& meta) {
         const auto titles = xml::get_elements_by_tag_name_ns(head, NS_TTM, "title");
-        if (!titles.empty()) {
-            const std::string title_text = trim_both(xml::text_content(*titles.front()));
+        for (const xml::Node* title_el : titles) {
+            const std::string title_text = trim_both(xml::text_content(*title_el));
             if (!title_text.empty()) {
                 meta.title.push_back(title_text);
             }
@@ -1352,10 +1679,11 @@ private:
                 agent.type = *type;
             }
             const auto names = xml::get_elements_by_tag_name_ns(*agent_el, NS_TTM, "name");
-            if (!names.empty()) {
-                const std::string raw_name = trim_both(xml::text_content(*names.front()));
+            for (const xml::Node* name_el : names) {
+                const std::string raw_name = trim_both(xml::text_content(*name_el));
                 if (!raw_name.empty()) {
                     agent.name = raw_name;
+                    break;
                 }
             }
             meta.agents[*id] = std::move(agent);
@@ -1422,8 +1750,7 @@ private:
             out.main = std::move(main);
         }
 
-        if (base.background_vocal.has_value()) {
-            const BackgroundVocal& bg_vocal = *base.background_vocal;
+        for (const BackgroundVocal& bg_vocal : base.background_vocals) {
             const std::string bg_text = normalize_text(bg_vocal.text, true);
             const bool has_bg_words = !ignore_words && !bg_vocal.words.empty();
             if (!bg_text.empty() || has_bg_words) {
@@ -1438,7 +1765,7 @@ private:
                 if (has_bg_words && !is_zero_fallback_word(bg_vocal.words)) {
                     bg.words = bg_vocal.words;
                 }
-                out.bg = std::move(bg);
+                out.bgs.push_back(std::move(bg));
             }
         }
 
@@ -1448,13 +1775,13 @@ private:
     void parse_itunes_extensions(const xml::Node& head,
                                  Metadata& meta,
                                  std::unordered_map<std::string, SidecarEntry>& sidecar) {
-        const auto itunes_metas = xml::get_elements_by_tag_name(head, "iTunesMetadata");
+        const auto itunes_metas = xml::get_elements_by_tag_name_itunes(head, "iTunesMetadata");
         for (const xml::Node* itunes_meta : itunes_metas) {
             const auto writers_containers =
-                xml::get_elements_by_tag_name(*itunes_meta, "songwriters");
-            if (!writers_containers.empty()) {
+                xml::get_elements_by_tag_name_itunes(*itunes_meta, "songwriters");
+            for (const xml::Node* writers_container : writers_containers) {
                 const auto writers =
-                    xml::get_elements_by_tag_name(*writers_containers.front(), "songwriter");
+                    xml::get_elements_by_tag_name_itunes(*writers_container, "songwriter");
                 for (const xml::Node* writer : writers) {
                     const std::string name = trim_both(xml::text_content(*writer));
                     if (!name.empty()) {
@@ -1467,37 +1794,37 @@ private:
                                        std::string_view item_tag,
                                        bool is_translation) {
                 const auto containers =
-                    xml::get_elements_by_tag_name(*itunes_meta, container_tag);
-                if (containers.empty()) {
-                    return;
-                }
-                const auto items = xml::get_elements_by_tag_name(*containers.front(), item_tag);
-                for (const xml::Node* item : items) {
-                    const auto lang = xml::get_attr_compat(*item, NS_XML, "lang");
-                    const auto type = is_translation
-                                          ? xml::get_attribute(*item, "type")
-                                          : std::optional<std::string>{};
-                    const auto text_nodes = xml::get_elements_by_tag_name(*item, "text");
-                    for (const xml::Node* text_node : text_nodes) {
-                        const auto for_id = xml::get_attribute(*text_node, "for");
-                        if (!for_id.has_value() || for_id->empty()) {
-                            continue;
-                        }
-                        const LyricBase parsed = parse_common_content(*text_node);
-                        ExtractedSubPair pair = extract_sub_content(parsed, lang, type, false);
-                        SidecarEntry& entry = sidecar[*for_id];
-                        if (pair.main.has_value()) {
-                            if (is_translation) {
-                                entry.translations.push_back(std::move(*pair.main));
-                            } else {
-                                entry.romanizations.push_back(std::move(*pair.main));
+                    xml::get_elements_by_tag_name_itunes(*itunes_meta, container_tag);
+                for (const xml::Node* container : containers) {
+                    const auto items = xml::get_elements_by_tag_name_itunes(*container, item_tag);
+                    for (const xml::Node* item : items) {
+                        const auto lang = xml::get_attr_compat(*item, NS_XML, "lang");
+                        const auto type = is_translation
+                                              ? xml::get_attribute(*item, "type")
+                                              : std::optional<std::string>{};
+                        const auto text_nodes = xml::get_elements_by_tag_name_itunes(*item, "text");
+                        for (const xml::Node* text_node : text_nodes) {
+                            const auto for_id = xml::get_attribute(*text_node, "for");
+                            if (!for_id.has_value() || for_id->empty()) {
+                                continue;
                             }
-                        }
-                        if (pair.bg.has_value()) {
-                            if (is_translation) {
-                                entry.bg_translations.push_back(std::move(*pair.bg));
-                            } else {
-                                entry.bg_romanizations.push_back(std::move(*pair.bg));
+                            const LyricBase parsed = parse_common_content(*text_node);
+                            ExtractedSubPair pair = extract_sub_content(parsed, lang, type, false);
+                            SidecarEntry& entry = sidecar[*for_id];
+                            if (pair.main.has_value()) {
+                                if (is_translation) {
+                                    entry.translations.push_back(std::move(*pair.main));
+                                } else {
+                                    entry.romanizations.push_back(std::move(*pair.main));
+                                }
+                            }
+                            for (std::size_t idx = 0; idx < pair.bgs.size(); ++idx) {
+                                if (is_translation) {
+                                    entry.bg_translations.emplace_back(idx, std::move(pair.bgs[idx]));
+                                } else {
+                                    entry.bg_romanizations.emplace_back(idx,
+                                                                        std::move(pair.bgs[idx]));
+                                }
                             }
                         }
                     }
@@ -1509,42 +1836,83 @@ private:
         }
     }
 
-    void parse_body(const xml::Node& doc,
-                    TtmlResult& result,
-                    const std::unordered_map<std::string, SidecarEntry>& sidecar) {
-        const auto bodies = xml::get_elements_by_tag_name(doc, "body");
-        if (bodies.empty()) {
-            return;
+    static bool div_has_direct_p(const xml::Node& div) noexcept {
+        for (const auto& child : div.children) {
+            if (child.kind == xml::NodeKind::Element && xml::is_tt_element(child, "p")) {
+                return true;
+            }
         }
-        const xml::Node& body = *bodies.front();
-        int current_block_index = 0;
+        return false;
+    }
 
-        for (const auto& child : body.children) {
+    static bool div_has_child_div(const xml::Node& div) noexcept {
+        for (const auto& child : div.children) {
+            if (child.kind == xml::NodeKind::Element && xml::is_tt_element(child, "div")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void process_div_element(const xml::Node& div,
+                             TtmlResult& result,
+                             const std::unordered_map<std::string, SidecarEntry>& sidecar,
+                             const std::optional<std::string>& inherited_song_part,
+                             int& current_block_index) {
+        std::optional<std::string> song_part = xml::get_itunes_attr(div, "song-part");
+        if (!song_part.has_value() || song_part->empty()) {
+            song_part = xml::get_itunes_attr(div, "songPart");
+        }
+        if (!song_part.has_value() || song_part->empty()) {
+            song_part = inherited_song_part;
+        }
+
+        const bool allocates_block = div_has_direct_p(div) || !div_has_child_div(div);
+        int own_block_index = current_block_index;
+        if (allocates_block) {
+            own_block_index = ++current_block_index;
+        }
+
+        for (const auto& child : div.children) {
             if (child.kind != xml::NodeKind::Element) {
                 continue;
             }
-            if (child.local_name == "div") {
-                ++current_block_index;
-                std::optional<std::string> song_part =
-                    xml::get_attr_compat(child, NS_ITUNES, "song-part");
-                if (!song_part.has_value() || song_part->empty()) {
-                    song_part = xml::get_attr_compat(child, NS_ITUNES, "songPart");
-                }
+            if (xml::is_tt_element(child, "div")) {
+                process_div_element(child, result, sidecar, song_part, current_block_index);
+            } else if (xml::is_tt_element(child, "p")) {
+                process_line_element(child, result.lines, sidecar, song_part, own_block_index);
+            }
+        }
+    }
 
-                auto p_list = xml::get_elements_by_tag_name_ns(child, NS_TT, "p");
-                if (p_list.empty()) {
-                    p_list = xml::get_elements_by_tag_name(child, "p");
+    void parse_body(const xml::Node& doc,
+                    TtmlResult& result,
+                    const std::unordered_map<std::string, SidecarEntry>& sidecar) {
+        const auto bodies = xml::get_elements_by_tag_name_compat(doc, NS_TT, "body");
+        if (bodies.empty()) {
+            return;
+        }
+        int current_block_index = 0;
+
+        for (const xml::Node* body : bodies) {
+            for (const auto& child : body->children) {
+                if (child.kind != xml::NodeKind::Element) {
+                    continue;
                 }
-                for (const xml::Node* p : p_list) {
-                    process_line_element(*p, result.lines, sidecar, song_part, current_block_index);
+                if (xml::is_tt_element(child, "div")) {
+                    process_div_element(child,
+                                        result,
+                                        sidecar,
+                                        std::nullopt,
+                                        current_block_index);
+                } else if (xml::is_tt_element(child, "p")) {
+                    ++current_block_index;
+                    process_line_element(child,
+                                         result.lines,
+                                         sidecar,
+                                         std::nullopt,
+                                         current_block_index);
                 }
-            } else if (child.local_name == "p") {
-                ++current_block_index;
-                process_line_element(child,
-                                     result.lines,
-                                     sidecar,
-                                     std::nullopt,
-                                     current_block_index);
             }
         }
     }
@@ -1554,15 +1922,21 @@ private:
                               const std::unordered_map<std::string, SidecarEntry>& sidecar,
                               const std::optional<std::string>& song_part,
                               int block_index) {
-        auto id = xml::get_attr_compat(p, NS_ITUNES, "key");
+        auto id = xml::get_itunes_attr(p, "key");
         if (!id.has_value() || id->empty()) {
             if (options_.require_line_key) {
                 return;
             }
-            id = "__auto_" + std::to_string(++auto_line_id_);
         }
 
         LyricBase base = parse_common_content(p);
+        if (base.text.empty() && base.words.empty() && base.background_vocals.empty()) {
+            return;
+        }
+        if (!id.has_value() || id->empty()) {
+            id = "__auto_" + std::to_string(++auto_line_id_);
+        }
+
         LyricLine line;
         static_cast<LyricBase&>(line) = std::move(base);
         line.id = *id;
@@ -1584,28 +1958,38 @@ private:
             line.romanizations.insert(line.romanizations.end(),
                                       ext.romanizations.begin(),
                                       ext.romanizations.end());
-            if (line.background_vocal.has_value()) {
-                line.background_vocal->translations.insert(
-                    line.background_vocal->translations.end(),
-                    ext.bg_translations.begin(),
-                    ext.bg_translations.end());
-                line.background_vocal->romanizations.insert(
-                    line.background_vocal->romanizations.end(),
-                    ext.bg_romanizations.begin(),
-                    ext.bg_romanizations.end());
+            if (!line.background_vocals.empty()) {
+                for (const auto& [idx, sub] : ext.bg_translations) {
+                    const std::size_t target = idx < line.background_vocals.size() ? idx : 0;
+                    line.background_vocals[target].translations.push_back(sub);
+                }
+                for (const auto& [idx, sub] : ext.bg_romanizations) {
+                    const std::size_t target = idx < line.background_vocals.size() ? idx : 0;
+                    line.background_vocals[target].romanizations.push_back(sub);
+                }
             }
+        }
+
+        if (!line.background_vocals.empty()) {
+            line.background_vocal = line.background_vocals.front();
+        } else {
+            line.background_vocal.reset();
         }
 
         lines.push_back(std::move(line));
     }
 
     LyricBase parse_common_content(const xml::Node& el) {
-        const auto begin_attr = xml::get_attr_compat(el, NS_XML, "begin", "begin");
-        const auto end_attr = xml::get_attr_compat(el, NS_XML, "end", "end");
-        const int orig_start =
-            begin_attr.has_value() ? parse_time_ms(*begin_attr, options_.allow_ms_suffix) : 0;
-        const int orig_end =
-            end_attr.has_value() ? parse_time_ms(*end_attr, options_.allow_ms_suffix) : 0;
+        const auto begin_attr = xml::get_attr_compat(el, NS_TT, "begin", "begin");
+        const auto end_attr = xml::get_attr_compat(el, NS_TT, "end", "end");
+        int orig_start = 0;
+        int orig_end = 0;
+        if (begin_attr.has_value() && !begin_attr->empty()) {
+            parse_time_attr(*begin_attr, "begin", orig_start);
+        }
+        if (end_attr.has_value() && !end_attr->empty()) {
+            parse_time_attr(*end_attr, "end", orig_end);
+        }
 
         ParsedState state;
         for (const auto& child : el.children) {
@@ -1616,18 +2000,14 @@ private:
             }
         }
 
-        if (state.background_vocal.has_value()) {
-            if (!state.bg_translations.empty()) {
-                state.background_vocal->translations.insert(
-                    state.background_vocal->translations.end(),
-                    state.bg_translations.begin(),
-                    state.bg_translations.end());
+        if (!state.background_vocals.empty()) {
+            for (auto& [idx, sub] : state.bg_translations) {
+                const std::size_t target = idx < state.background_vocals.size() ? idx : 0;
+                state.background_vocals[target].translations.push_back(std::move(sub));
             }
-            if (!state.bg_romanizations.empty()) {
-                state.background_vocal->romanizations.insert(
-                    state.background_vocal->romanizations.end(),
-                    state.bg_romanizations.begin(),
-                    state.bg_romanizations.end());
+            for (auto& [idx, sub] : state.bg_romanizations) {
+                const std::size_t target = idx < state.background_vocals.size() ? idx : 0;
+                state.background_vocals[target].romanizations.push_back(std::move(sub));
             }
         }
 
@@ -1635,7 +2015,7 @@ private:
 
         int start_time = orig_start;
         int end_time = orig_end;
-        calculate_time_range(start_time, end_time, state.words, state.background_vocal);
+        calculate_time_range(start_time, end_time, state.words, state.background_vocals);
 
         const std::string clean_text = normalize_text(state.full_text, true);
         const bool has_time_attrs = begin_attr.has_value() || end_attr.has_value();
@@ -1658,14 +2038,17 @@ private:
         out.is_fallback_word = is_fallback;
         out.translations = std::move(state.translations);
         out.romanizations = std::move(state.romanizations);
-        out.background_vocal = std::move(state.background_vocal);
+        if (!state.background_vocals.empty()) {
+            out.background_vocal = state.background_vocals.front();
+        }
+        out.background_vocals = std::move(state.background_vocals);
         return out;
     }
 
     static void calculate_time_range(int& start_time,
                                      int& end_time,
                                      const std::vector<Syllable>& words,
-                                     const std::optional<BackgroundVocal>& bg_vocal) noexcept {
+                                     const std::vector<BackgroundVocal>& bg_vocals) noexcept {
         bool has_child = false;
         int min_child_start = std::numeric_limits<int>::max();
         int max_child_end = 0;
@@ -1679,13 +2062,13 @@ private:
                 max_child_end = w.end_time;
             }
         }
-        if (bg_vocal.has_value()) {
+        for (const auto& bg_vocal : bg_vocals) {
             has_child = true;
-            if (bg_vocal->start_time < min_child_start) {
-                min_child_start = bg_vocal->start_time;
+            if (bg_vocal.start_time < min_child_start) {
+                min_child_start = bg_vocal.start_time;
             }
-            if (bg_vocal->end_time > max_child_end) {
-                max_child_end = bg_vocal->end_time;
+            if (bg_vocal.end_time > max_child_end) {
+                max_child_end = bg_vocal.end_time;
             }
         }
         if (!has_child) {
@@ -1722,53 +2105,165 @@ private:
         }
     }
 
-    void process_element_node(ParsedState& state, const xml::Node& el) {
+    static void emit_word_text(ParsedState& state,
+                               std::string_view raw_text,
+                               const WordContext& ctx) {
+        const bool is_formatting = raw_text.find('\n') != std::string_view::npos;
+        if (is_formatting && trim_both(raw_text).empty()) {
+            return;
+        }
+        const std::string normalized = normalize_text(raw_text, false);
+        state.full_text += normalized;
+
+        if (!ctx.has_timing) {
+            if (!is_formatting && !normalized.empty() && trim_both(normalized).empty()) {
+                if (!state.words.empty()) {
+                    state.words.back().ends_with_space = true;
+                }
+            }
+            return;
+        }
+
+        if (!is_formatting && !normalized.empty() && trim_both(normalized).empty()) {
+            if (!state.words.empty()) {
+                state.words.back().ends_with_space = true;
+            }
+            return;
+        }
+
+        const bool starts_ws = !is_formatting && starts_with_whitespace(normalized);
+        const bool ends_ws = !is_formatting && ends_with_whitespace(normalized);
+        const std::string clean_text = trim_both(normalized);
+
+        if (starts_ws && !state.words.empty()) {
+            state.words.back().ends_with_space = true;
+        }
+        if (!clean_text.empty()) {
+            Syllable syl;
+            syl.text = clean_text;
+            syl.start_time = ctx.start_time;
+            syl.end_time = ctx.end_time;
+            syl.ends_with_space = ends_ws;
+            syl.obscene = ctx.obscene;
+            syl.empty_beat = ctx.empty_beat;
+            state.words.push_back(std::move(syl));
+        }
+    }
+
+    static bool is_special_element(const xml::Node& el) {
         const auto ruby_attr = xml::get_attr_compat(el, NS_TTS, "ruby", "tts:ruby");
         if (ruby_attr.has_value() && *ruby_attr == "container") {
-            process_ruby_element(state, el);
+            return true;
+        }
+        const auto role = xml::get_attr_compat(el, NS_TTM, "role");
+        if (role.has_value() &&
+            (*role == "x-bg" || *role == "x-translation" || *role == "x-roman")) {
+            return true;
+        }
+        const auto begin_attr = xml::get_attr_compat(el, NS_TT, "begin", "begin");
+        const auto end_attr = xml::get_attr_compat(el, NS_TT, "end", "end");
+        return begin_attr.has_value() && !begin_attr->empty() && end_attr.has_value() &&
+               !end_attr->empty();
+    }
+
+    static bool has_special_descendant(const xml::Node& el) {
+        for (const auto& child : el.children) {
+            if (child.kind != xml::NodeKind::Element) {
+                continue;
+            }
+            if (is_special_element(child) || has_special_descendant(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void process_element_node(ParsedState& state,
+                              const xml::Node& el,
+                              const WordContext& word_ctx = {}) {
+        const auto ruby_attr = xml::get_attr_compat(el, NS_TTS, "ruby", "tts:ruby");
+        if (ruby_attr.has_value() && *ruby_attr == "container") {
+            process_ruby_element(state, el, word_ctx);
             return;
         }
 
         const auto role = xml::get_attr_compat(el, NS_TTM, "role");
         if (role.has_value() && *role == "x-bg") {
-            state.background_vocal = parse_background_vocal(el);
+            state.background_vocals.push_back(parse_background_vocal(el));
         } else if (role.has_value() && *role == "x-translation") {
             auto sub = parse_inline_sub_content(el);
             if (sub.main.has_value()) {
                 state.translations.push_back(std::move(*sub.main));
             }
-            if (sub.bg.has_value()) {
-                state.bg_translations.push_back(std::move(*sub.bg));
+            for (std::size_t idx = 0; idx < sub.bgs.size(); ++idx) {
+                state.bg_translations.emplace_back(idx, std::move(sub.bgs[idx]));
             }
         } else if (role.has_value() && *role == "x-roman") {
             auto sub = parse_inline_sub_content(el);
             if (sub.main.has_value()) {
                 state.romanizations.push_back(std::move(*sub.main));
             }
-            if (sub.bg.has_value()) {
-                state.bg_romanizations.push_back(std::move(*sub.bg));
+            for (std::size_t idx = 0; idx < sub.bgs.size(); ++idx) {
+                state.bg_romanizations.emplace_back(idx, std::move(sub.bgs[idx]));
             }
         } else {
-            process_word_element(state, el);
+            process_word_element(state, el, word_ctx);
         }
     }
 
-    void process_ruby_element(ParsedState& state, const xml::Node& container) {
-        const auto obscene_attr = xml::get_attr_compat(container, NS_AMLL, "obscene", "amll:obscene");
-        const bool is_obscene = obscene_attr.has_value() && *obscene_attr == "true";
-
-        std::optional<int> empty_beat;
-        if (const auto beat_attr =
-                xml::get_attr_compat(container, NS_AMLL, "empty-beat", "amll:empty-beat");
-            beat_attr.has_value()) {
-            int parsed = 0;
-            if (parse_int_strict(trim_both(*beat_attr), parsed)) {
-                empty_beat = parsed;
-            }
+    void process_ruby_element(ParsedState& state,
+                              const xml::Node& container,
+                              const WordContext& parent_ctx) {
+        const bool is_obscene = parent_ctx.obscene || parse_obscene_attr(container);
+        std::optional<int> empty_beat = parse_empty_beat_attr(container);
+        if (!empty_beat.has_value()) {
+            empty_beat = parent_ctx.empty_beat;
         }
 
+        bool has_fallback_time = false;
+        int fallback_start = 0;
+        int fallback_end = 0;
+        const auto c_begin = xml::get_attr_compat(container, NS_TT, "begin", "begin");
+        const auto c_end = xml::get_attr_compat(container, NS_TT, "end", "end");
+        if (c_begin.has_value() && !c_begin->empty() && c_end.has_value() && !c_end->empty()) {
+            has_fallback_time = true;
+            parse_time_attr(*c_begin, "begin", fallback_start);
+            parse_time_attr(*c_end, "end", fallback_end);
+        } else if (parent_ctx.has_timing) {
+            has_fallback_time = true;
+            fallback_start = parent_ctx.start_time;
+            fallback_end = parent_ctx.end_time;
+        }
+
+        struct PendingRubyTag {
+            std::string text;
+            bool has_time = false;
+            int start_time = 0;
+            int end_time = 0;
+        };
+
         std::string base_text;
-        std::vector<RubyTag> ruby_tags;
+        bool has_base_time = false;
+        int base_start = std::numeric_limits<int>::max();
+        int base_end = 0;
+        std::vector<PendingRubyTag> pending_tags;
+
+        auto collect_ruby_text = [&](const xml::Node& t_node) {
+            const auto begin = xml::get_attr_compat(t_node, NS_TT, "begin", "begin");
+            const auto end = xml::get_attr_compat(t_node, NS_TT, "end", "end");
+            const std::string text = trim_both(normalize_text(xml::text_content(t_node), false));
+            if (text.empty()) {
+                return;
+            }
+            PendingRubyTag tag;
+            tag.text = text;
+            if (begin.has_value() && !begin->empty() && end.has_value() && !end->empty()) {
+                tag.has_time = true;
+                parse_time_attr(*begin, "begin", tag.start_time);
+                parse_time_attr(*end, "end", tag.end_time);
+            }
+            pending_tags.push_back(std::move(tag));
+        };
 
         for (const auto& child : container.children) {
             if (child.kind != xml::NodeKind::Element) {
@@ -1779,7 +2274,26 @@ private:
                 continue;
             }
             if (*child_ruby == "base") {
-                base_text = normalize_text(xml::text_content(child), false);
+                base_text += normalize_text(xml::text_content(child), false);
+                const auto b_begin = xml::get_attr_compat(child, NS_TT, "begin", "begin");
+                const auto b_end = xml::get_attr_compat(child, NS_TT, "end", "end");
+                if (b_begin.has_value() && !b_begin->empty() && b_end.has_value() &&
+                    !b_end->empty()) {
+                    int bs = 0;
+                    int be = 0;
+                    parse_time_attr(*b_begin, "begin", bs);
+                    parse_time_attr(*b_end, "end", be);
+                    if (!has_base_time) {
+                        has_base_time = true;
+                        base_start = bs;
+                        base_end = be;
+                    } else {
+                        base_start = std::min(base_start, bs);
+                        base_end = std::max(base_end, be);
+                    }
+                }
+            } else if (*child_ruby == "text") {
+                collect_ruby_text(child);
             } else if (*child_ruby == "textContainer") {
                 for (const auto& t_node : child.children) {
                     if (t_node.kind != xml::NodeKind::Element) {
@@ -1789,19 +2303,15 @@ private:
                     if (!t_attr.has_value() || *t_attr != "text") {
                         continue;
                     }
-                    const auto begin = xml::get_attr_compat(t_node, NS_XML, "begin", "begin");
-                    const auto end = xml::get_attr_compat(t_node, NS_XML, "end", "end");
-                    const std::string text = trim_both(normalize_text(xml::text_content(t_node), false));
-                    if (!text.empty() && begin.has_value() && !begin->empty() && end.has_value() &&
-                        !end->empty()) {
-                        RubyTag tag;
-                        tag.text = text;
-                        tag.start_time = parse_time_ms(*begin, options_.allow_ms_suffix);
-                        tag.end_time = parse_time_ms(*end, options_.allow_ms_suffix);
-                        ruby_tags.push_back(std::move(tag));
-                    }
+                    collect_ruby_text(t_node);
                 }
             }
+        }
+
+        if (!has_fallback_time && has_base_time) {
+            has_fallback_time = true;
+            fallback_start = base_start;
+            fallback_end = base_end;
         }
 
         if (base_text.empty()) {
@@ -1809,19 +2319,40 @@ private:
         }
         state.full_text += base_text;
 
+        std::vector<RubyTag> ruby_tags;
+        ruby_tags.reserve(pending_tags.size());
+        bool has_explicit_ruby_time = false;
+        int explicit_start = std::numeric_limits<int>::max();
+        int explicit_end = 0;
+        for (auto& pt : pending_tags) {
+            RubyTag tag;
+            tag.text = std::move(pt.text);
+            if (pt.has_time) {
+                tag.start_time = pt.start_time;
+                tag.end_time = pt.end_time;
+                if (!has_explicit_ruby_time) {
+                    has_explicit_ruby_time = true;
+                    explicit_start = tag.start_time;
+                    explicit_end = tag.end_time;
+                } else {
+                    explicit_start = std::min(explicit_start, tag.start_time);
+                    explicit_end = std::max(explicit_end, tag.end_time);
+                }
+            } else if (has_fallback_time) {
+                tag.start_time = fallback_start;
+                tag.end_time = fallback_end;
+            }
+            ruby_tags.push_back(std::move(tag));
+        }
+
         int start_time = 0;
         int end_time = 0;
-        if (!ruby_tags.empty()) {
-            start_time = ruby_tags.front().start_time;
-            end_time = ruby_tags.front().end_time;
-            for (const auto& tag : ruby_tags) {
-                if (tag.start_time < start_time) {
-                    start_time = tag.start_time;
-                }
-                if (tag.end_time > end_time) {
-                    end_time = tag.end_time;
-                }
-            }
+        if (has_explicit_ruby_time) {
+            start_time = explicit_start;
+            end_time = explicit_end;
+        } else if (has_fallback_time) {
+            start_time = fallback_start;
+            end_time = fallback_end;
         }
 
         const std::string clean_base = trim_both(base_text);
@@ -1843,47 +2374,36 @@ private:
         }
     }
 
-    void process_word_element(ParsedState& state, const xml::Node& el) {
-        const auto w_begin = xml::get_attr_compat(el, NS_XML, "begin", "begin");
-        const auto w_end = xml::get_attr_compat(el, NS_XML, "end", "end");
+    void process_word_element(ParsedState& state,
+                              const xml::Node& el,
+                              const WordContext& parent_ctx) {
+        const auto w_begin = xml::get_attr_compat(el, NS_TT, "begin", "begin");
+        const auto w_end = xml::get_attr_compat(el, NS_TT, "end", "end");
 
-        const auto obscene_attr = xml::get_attr_compat(el, NS_AMLL, "obscene", "amll:obscene");
-        const bool is_obscene = obscene_attr.has_value() && *obscene_attr == "true";
+        WordContext ctx = parent_ctx;
+        ctx.obscene = parent_ctx.obscene || parse_obscene_attr(el);
+        if (auto beat = parse_empty_beat_attr(el); beat.has_value()) {
+            ctx.empty_beat = beat;
+        }
+        if (w_begin.has_value() && !w_begin->empty() && w_end.has_value() && !w_end->empty()) {
+            ctx.has_timing = true;
+            parse_time_attr(*w_begin, "begin", ctx.start_time);
+            parse_time_attr(*w_end, "end", ctx.end_time);
+        }
 
-        std::optional<int> empty_beat;
-        if (const auto beat_attr =
-                xml::get_attr_compat(el, NS_AMLL, "empty-beat", "amll:empty-beat");
-            beat_attr.has_value()) {
-            int parsed = 0;
-            if (parse_int_strict(trim_both(*beat_attr), parsed)) {
-                empty_beat = parsed;
+        if (has_special_descendant(el)) {
+            for (const auto& child : el.children) {
+                if (child.kind == xml::NodeKind::Text) {
+                    emit_word_text(state, child.text, ctx);
+                } else if (child.kind == xml::NodeKind::Element) {
+                    process_element_node(state, child, ctx);
+                }
             }
+            return;
         }
 
         const std::string raw_text = xml::text_content(el);
-        const std::string normalized = normalize_text(raw_text, false);
-        state.full_text += normalized;
-
-        if (w_begin.has_value() && !w_begin->empty() && w_end.has_value() && !w_end->empty()) {
-            const bool is_formatting = raw_text.find('\n') != std::string::npos;
-            const bool starts_ws = !is_formatting && starts_with_whitespace(normalized);
-            const bool ends_ws = !is_formatting && ends_with_whitespace(normalized);
-            const std::string clean_text = trim_both(normalized);
-
-            if (starts_ws && !state.words.empty()) {
-                state.words.back().ends_with_space = true;
-            }
-            if (!clean_text.empty()) {
-                Syllable syl;
-                syl.text = clean_text;
-                syl.start_time = parse_time_ms(*w_begin, options_.allow_ms_suffix);
-                syl.end_time = parse_time_ms(*w_end, options_.allow_ms_suffix);
-                syl.ends_with_space = ends_ws;
-                syl.obscene = is_obscene;
-                syl.empty_beat = empty_beat;
-                state.words.push_back(std::move(syl));
-            }
-        }
+        emit_word_text(state, raw_text, ctx);
     }
 
     BackgroundVocal parse_background_vocal(const xml::Node& el) {
@@ -1938,7 +2458,7 @@ inline AmllLine convert_base_to_amll_line(const LyricBase& source,
             }
             out.words.push_back(std::move(aw));
         }
-    } else {
+    } else if (!source.text.empty()) {
         AmllWord fallback;
         fallback.start_time = source.start_time;
         fallback.end_time = source.end_time;
@@ -1947,7 +2467,7 @@ inline AmllLine convert_base_to_amll_line(const LyricBase& source,
     }
 
     if (!source.translations.empty()) {
-        const SubLyricContent* chosen = &source.translations.front();
+        const SubLyricContent* chosen = nullptr;
         if (options.translation_language.has_value()) {
             for (const auto& t : source.translations) {
                 if (t.language == options.translation_language) {
@@ -1955,12 +2475,19 @@ inline AmllLine convert_base_to_amll_line(const LyricBase& source,
                     break;
                 }
             }
+            if (chosen == nullptr && options.fallback_to_first_translation) {
+                chosen = &source.translations.front();
+            }
+        } else {
+            chosen = &source.translations.front();
         }
-        out.translated_lyric = chosen->text;
+        if (chosen != nullptr) {
+            out.translated_lyric = chosen->text;
+        }
     }
 
     if (!source.romanizations.empty()) {
-        const SubLyricContent* chosen = &source.romanizations.front();
+        const SubLyricContent* chosen = nullptr;
         if (options.romanization_language.has_value()) {
             for (const auto& r : source.romanizations) {
                 if (r.language == options.romanization_language) {
@@ -1968,11 +2495,18 @@ inline AmllLine convert_base_to_amll_line(const LyricBase& source,
                     break;
                 }
             }
+            if (chosen == nullptr && options.fallback_to_first_romanization) {
+                chosen = &source.romanizations.front();
+            }
+        } else {
+            chosen = &source.romanizations.front();
         }
-        if (chosen->words.empty()) {
-            out.roman_lyric = chosen->text;
-        } else if (!out.words.empty()) {
-            align_romanization(out.words, chosen->words);
+        if (chosen != nullptr) {
+            if (chosen->words.empty()) {
+                out.roman_lyric = chosen->text;
+            } else if (!out.words.empty()) {
+                align_romanization(out.words, chosen->words);
+            }
         }
     }
 
@@ -2086,8 +2620,17 @@ AMLL_PARSER_API AmllResult to_amll_lyrics(const TtmlResult& result, const ToAmll
 
     for (const auto& line : result.lines) {
         const bool is_duet = tracker.next(result.metadata, line.agent_id);
-        out.lines.push_back(detail::convert_base_to_amll_line(line, false, is_duet, options));
-        if (line.background_vocal.has_value()) {
+        if (!line.words.empty() || !line.text.empty()) {
+            out.lines.push_back(detail::convert_base_to_amll_line(line, false, is_duet, options));
+        }
+        if (!line.background_vocals.empty()) {
+            for (const auto& bg : line.background_vocals) {
+                if (!bg.words.empty() || !bg.text.empty()) {
+                    out.lines.push_back(detail::convert_bg_to_amll_line(bg, is_duet, options));
+                }
+            }
+        } else if (line.background_vocal.has_value() &&
+                   (!line.background_vocal->words.empty() || !line.background_vocal->text.empty())) {
             out.lines.push_back(
                 detail::convert_bg_to_amll_line(*line.background_vocal, is_duet, options));
         }

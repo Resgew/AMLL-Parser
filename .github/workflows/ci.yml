@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DAMLL_PARSER_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  linux-gcc:
+    runs-on: ubuntu-latest
+    env:
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAMLL_PARSER_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build -j
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  linux-clang-sanitizers:
+    runs-on: ubuntu-latest
+    env:
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure with ASan and UBSan
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DAMLL_PARSER_WARNINGS_AS_ERRORS=ON -DAMLL_PARSER_ENABLE_SANITIZERS=ON
+      - name: Build
+        run: cmake --build build -j
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Configure fuzzer
+        run: cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=Debug -DAMLL_PARSER_BUILD_TESTS=OFF -DAMLL_PARSER_BUILD_FUZZER=ON -DAMLL_PARSER_WARNINGS_AS_ERRORS=ON
+      - name: Build fuzzer
+        run: cmake --build build-fuzz -j
+      - name: Run fuzzer smoke test
+        run: ./build-fuzz/amll_parser_fuzz -max_total_time=1
