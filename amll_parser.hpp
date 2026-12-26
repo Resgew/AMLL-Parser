@@ -1484,6 +1484,32 @@ inline std::vector<const Node*> get_elements_by_tag_name_compat(const Node& node
     return out;
 }
 
+inline void collect_by_tag_name_ns_or_qname(const Node& node,
+                                            std::string_view ns_uri,
+                                            std::string_view local_name,
+                                            std::string_view fallback_qname,
+                                            std::vector<const Node*>& out) {
+    for (const auto& child : node.children) {
+        if (child.kind != NodeKind::Element) {
+            continue;
+        }
+        if ((child.ns_uri == ns_uri && child.local_name == local_name) ||
+            (child.ns_uri.empty() && child.qualified_name == fallback_qname)) {
+            out.push_back(&child);
+        }
+        collect_by_tag_name_ns_or_qname(child, ns_uri, local_name, fallback_qname, out);
+    }
+}
+
+inline std::vector<const Node*> get_elements_by_tag_name_ns_or_qname(const Node& node,
+                                                                     std::string_view ns_uri,
+                                                                     std::string_view local_name,
+                                                                     std::string_view fallback_qname) {
+    std::vector<const Node*> out;
+    collect_by_tag_name_ns_or_qname(node, ns_uri, local_name, fallback_qname, out);
+    return out;
+}
+
 inline void collect_by_tag_name_itunes_ns(const Node& node,
                                           std::string_view local_name,
                                           std::vector<const Node*>& out) {
@@ -1855,10 +1881,11 @@ private:
     }
 
     static void parse_amll_meta(const xml::Node& head, Metadata& meta) {
-        const auto metas = xml::get_elements_by_tag_name_ns(head, NS_AMLL, "meta");
+        const auto metas =
+            xml::get_elements_by_tag_name_ns_or_qname(head, NS_AMLL, "meta", "amll:meta");
         for (const xml::Node* el : metas) {
-            const auto key = xml::get_attr_compat(*el, NS_AMLL, "key");
-            const auto raw_value = xml::get_attr_compat(*el, NS_AMLL, "value");
+            const auto key = xml::get_attr_compat(*el, NS_AMLL, "key", "amll:key");
+            const auto raw_value = xml::get_attr_compat(*el, NS_AMLL, "value", "amll:value");
             if (!key.has_value() || key->empty() || !raw_value.has_value() || raw_value->empty()) {
                 continue;
             }

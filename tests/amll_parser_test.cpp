@@ -1614,6 +1614,129 @@ void test_ruby_base_container_nested_timing_and_bg() {
     }
 }
 
+void test_amll_meta_undeclared_prefix_compat() {
+    const std::string undeclared_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+            <head>
+                <metadata>
+                    <amll:meta key="musicName" value="Deep in the Veins"/>
+                    <amll:meta key="artists" value="Hebe Tien"/>
+                    <amll:meta key="album" value="The Land of Maybe"/>
+                    <amll:meta key="isrc" value="TWEW72601009"/>
+                    <amll:meta key="ncmMusicId" value="3439441352"/>
+                    <amll:meta key="qqMusicId" value="727857081"/>
+                    <amll:meta key="spotifyId" value="5U7jVCXTYXlZOeFQCqfJ04"/>
+                    <amll:meta key="appleMusicId" value="6812635415"/>
+                    <amll:meta key="ttmlAuthorGithub" value="250306205"/>
+                    <amll:meta key="ttmlAuthorGithubLogin" value="kid141252010"/>
+                    <amll:meta amll:key="Composer" amll:value="Test Composer"/>
+                    <meta key="musicName" value="Should Ignore Unprefixed"/>
+                    <other:meta key="musicName" value="Should Ignore Other"/>
+                </metadata>
+            </head>
+            <body>
+                <div>
+                    <p begin="1s" end="2s" itunes:key="L1">Line</p>
+                </div>
+            </body>
+        </tt>
+    )";
+    auto res = amll_parser::parse_ttml_document(undeclared_xml);
+    CHECK(res.has_value());
+    if (res) {
+        CHECK_EQ(res->metadata.title.size(), std::size_t{1});
+        if (!res->metadata.title.empty()) {
+            CHECK_STR_EQ(res->metadata.title[0], "Deep in the Veins");
+        }
+        CHECK_EQ(res->metadata.artist.size(), std::size_t{1});
+        if (!res->metadata.artist.empty()) {
+            CHECK_STR_EQ(res->metadata.artist[0], "Hebe Tien");
+        }
+        CHECK_EQ(res->metadata.album.size(), std::size_t{1});
+        if (!res->metadata.album.empty()) {
+            CHECK_STR_EQ(res->metadata.album[0], "The Land of Maybe");
+        }
+        CHECK_EQ(res->metadata.isrc.size(), std::size_t{1});
+        CHECK_EQ(res->metadata.platform_ids.ncm_music_id.size(), std::size_t{1});
+        CHECK_EQ(res->metadata.platform_ids.qq_music_id.size(), std::size_t{1});
+        CHECK_EQ(res->metadata.platform_ids.spotify_id.size(), std::size_t{1});
+        CHECK_EQ(res->metadata.platform_ids.apple_music_id.size(), std::size_t{1});
+        CHECK_EQ(res->metadata.author_ids.size(), std::size_t{1});
+        CHECK_EQ(res->metadata.author_names.size(), std::size_t{1});
+        CHECK_EQ(res->metadata.raw_properties.size(), std::size_t{1});
+        if (!res->metadata.raw_properties.empty()) {
+            CHECK_STR_EQ(res->metadata.raw_properties[0].first, "Composer");
+            CHECK_EQ(res->metadata.raw_properties[0].second.size(), std::size_t{1});
+            if (!res->metadata.raw_properties[0].second.empty()) {
+                CHECK_STR_EQ(res->metadata.raw_properties[0].second[0], "Test Composer");
+            }
+        }
+        auto amll = amll_parser::to_amll_lyrics(*res);
+        bool found_title = false;
+        bool found_ncm = false;
+        for (const auto& entry : amll.metadata) {
+            if (entry.key == "musicName" && entry.values.size() == 1 &&
+                entry.values[0] == "Deep in the Veins") {
+                found_title = true;
+            }
+            if (entry.key == "ncmMusicId" && entry.values.size() == 1 &&
+                entry.values[0] == "3439441352") {
+                found_ncm = true;
+            }
+        }
+        CHECK(found_title && found_ncm);
+    }
+
+    const std::string custom_prefix_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+            xmlns:custom="http://www.example.com/ns/amll">
+            <head>
+                <metadata>
+                    <custom:meta key="musicName" value="Custom Prefix Title"/>
+                </metadata>
+            </head>
+            <body>
+                <div>
+                    <p begin="1s" end="2s" itunes:key="L1">Line</p>
+                </div>
+            </body>
+        </tt>
+    )";
+    auto custom_res = amll_parser::parse_ttml_document(custom_prefix_xml);
+    CHECK(custom_res.has_value());
+    if (custom_res) {
+        CHECK_EQ(custom_res->metadata.title.size(), std::size_t{1});
+        if (!custom_res->metadata.title.empty()) {
+            CHECK_STR_EQ(custom_res->metadata.title[0], "Custom Prefix Title");
+        }
+    }
+
+    const std::string rebound_prefix_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal"
+            xmlns:amll="http://example.com/other">
+            <head>
+                <metadata>
+                    <amll:meta key="musicName" value="Wrong Namespace"/>
+                </metadata>
+            </head>
+            <body>
+                <div>
+                    <p begin="1s" end="2s" itunes:key="L1">Line</p>
+                </div>
+            </body>
+        </tt>
+    )";
+    auto rebound_res = amll_parser::parse_ttml_document(rebound_prefix_xml);
+    CHECK(rebound_res.has_value());
+    if (rebound_res) {
+        CHECK(rebound_res->metadata.title.empty());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1633,6 +1756,7 @@ int main(int argc, char** argv) {
     test_duet_undeclared_agents();
     test_timing_inheritance_and_explicit_bounds();
     test_ruby_base_container_nested_timing_and_bg();
+    test_amll_meta_undeclared_prefix_compat();
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string_view(argv[i]) == "--upstream-fixtures") {
