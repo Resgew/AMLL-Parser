@@ -1518,6 +1518,102 @@ void test_timing_inheritance_and_explicit_bounds() {
     }
 }
 
+void test_ruby_base_container_nested_timing_and_bg() {
+    const std::string xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+            xmlns:tts="http://www.w3.org/ns/ttml#styling"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="1s" end="5s" itunes:key="R1">
+                    <span tts:ruby="container">
+                        <span tts:ruby="baseContainer">
+                            <span tts:ruby="base"><span begin="1.1s" end="1.4s">漢</span></span>
+                            <span tts:ruby="base"><span begin="1.4s" end="1.8s">字</span></span>
+                        </span>
+                        <span tts:ruby="textContainer">
+                            <span tts:ruby="text">
+                                <span begin="1.1s" end="1.3s">か</span>
+                                <span begin="1.3s" end="1.5s">ん</span>
+                                <span begin="1.5s" end="1.8s">じ</span>
+                            </span>
+                        </span>
+                    </span>
+                    <span tts:ruby="container">
+                        <span tts:ruby="base">空</span>
+                        <span tts:ruby="text">
+                            <span begin="2.0s" end="2.4s">そ</span>
+                            <span begin="2.4s" end="2.8s">ら</span>
+                        </span>
+                    </span>
+                    <span ttm:role="x-bg" begin="3.0s" end="4.2s">
+                        <span tts:ruby="container">
+                            <span tts:ruby="base">夢</span>
+                            <span tts:ruby="textContainer">
+                                <span tts:ruby="text" begin="3.1s" end="3.5s">ゆ</span>
+                                <span tts:ruby="text" begin="3.5s" end="3.9s">め</span>
+                            </span>
+                        </span>
+                    </span>
+                </p>
+            </body>
+        </tt>
+    )";
+    auto res = amll_parser::parse_ttml_document(xml);
+    CHECK(res.has_value());
+    if (!res) {
+        return;
+    }
+    const auto* r1 = find_line(*res, "R1");
+    CHECK(r1 != nullptr);
+    if (r1 == nullptr) {
+        return;
+    }
+    CHECK_EQ(r1->words.size(), std::size_t{2});
+    if (r1->words.size() == 2) {
+        CHECK_STR_EQ(r1->words[0].text, "漢字");
+        CHECK_EQ(r1->words[0].start_time, 1100);
+        CHECK_EQ(r1->words[0].end_time, 1800);
+        CHECK_EQ(r1->words[0].ruby.size(), std::size_t{3});
+        if (r1->words[0].ruby.size() == 3) {
+            CHECK_STR_EQ(r1->words[0].ruby[0].text, "か");
+            CHECK_EQ(r1->words[0].ruby[0].start_time, 1100);
+            CHECK_EQ(r1->words[0].ruby[0].end_time, 1300);
+            CHECK_STR_EQ(r1->words[0].ruby[1].text, "ん");
+            CHECK_STR_EQ(r1->words[0].ruby[2].text, "じ");
+            CHECK_EQ(r1->words[0].ruby[2].end_time, 1800);
+        }
+
+        CHECK_STR_EQ(r1->words[1].text, "空");
+        CHECK_EQ(r1->words[1].start_time, 2000);
+        CHECK_EQ(r1->words[1].end_time, 2800);
+        CHECK_EQ(r1->words[1].ruby.size(), std::size_t{2});
+        if (r1->words[1].ruby.size() == 2) {
+            CHECK_STR_EQ(r1->words[1].ruby[0].text, "そ");
+            CHECK_EQ(r1->words[1].ruby[0].start_time, 2000);
+            CHECK_EQ(r1->words[1].ruby[0].end_time, 2400);
+            CHECK_STR_EQ(r1->words[1].ruby[1].text, "ら");
+            CHECK_EQ(r1->words[1].ruby[1].start_time, 2400);
+            CHECK_EQ(r1->words[1].ruby[1].end_time, 2800);
+        }
+    }
+    CHECK_EQ(r1->background_vocals.size(), std::size_t{1});
+    if (r1->background_vocals.size() == 1) {
+        const auto& bg = r1->background_vocals[0];
+        CHECK_EQ(bg.words.size(), std::size_t{1});
+        if (bg.words.size() == 1) {
+            CHECK_STR_EQ(bg.words[0].text, "夢");
+            CHECK_EQ(bg.words[0].ruby.size(), std::size_t{2});
+            if (bg.words[0].ruby.size() == 2) {
+                CHECK_STR_EQ(bg.words[0].ruby[0].text, "ゆ");
+                CHECK_EQ(bg.words[0].ruby[0].start_time, 3100);
+                CHECK_STR_EQ(bg.words[0].ruby[1].text, "め");
+                CHECK_EQ(bg.words[0].ruby[1].end_time, 3900);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1536,6 +1632,7 @@ int main(int argc, char** argv) {
     test_xml_entities_compatibility();
     test_duet_undeclared_agents();
     test_timing_inheritance_and_explicit_bounds();
+    test_ruby_base_container_nested_timing_and_bg();
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string_view(argv[i]) == "--upstream-fixtures") {
