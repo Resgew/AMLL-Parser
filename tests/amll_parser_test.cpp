@@ -1836,6 +1836,82 @@ void test_ruby_edge_cases_multiline_nested_and_errors() {
 
     auto strict = amll_parser::parse_ttml_document(bad_time_xml, {.strict_time_parsing = true});
     CHECK(!strict && strict.error().code == amll_parser::ErrorCode::TimeParseError);
+
+    const std::string nested_bad_base_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:tts="http://www.w3.org/ns/ttml#styling"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="1s" end="5s" itunes:key="NB">
+                    <span tts:ruby="container">
+                        <span tts:ruby="base"><span begin="bad" end="worse"><span begin="1.2s" end="1.6s">漢</span></span></span>
+                        <span tts:ruby="text">かん</span>
+                    </span>
+                </p>
+            </body>
+        </tt>
+    )";
+    auto nb_lenient = amll_parser::parse_ttml_document(nested_bad_base_xml);
+    CHECK(nb_lenient.has_value());
+    if (nb_lenient) {
+        CHECK_EQ(nb_lenient->diagnostics.size(), std::size_t{2});
+        for (const auto& d : nb_lenient->diagnostics) {
+            CHECK(d.code == amll_parser::DiagnosticCode::InvalidTime);
+        }
+        const auto* nb = find_line(*nb_lenient, "NB");
+        CHECK(nb != nullptr && nb->words.size() == 1);
+        if (nb != nullptr && nb->words.size() == 1) {
+            CHECK_EQ(nb->words[0].start_time, 1200);
+            CHECK_EQ(nb->words[0].end_time, 1600);
+            CHECK_EQ(nb->words[0].ruby.size(), std::size_t{1});
+            if (nb->words[0].ruby.size() == 1) {
+                CHECK_STR_EQ(nb->words[0].ruby[0].text, "かん");
+                CHECK_EQ(nb->words[0].ruby[0].start_time, 1200);
+                CHECK_EQ(nb->words[0].ruby[0].end_time, 1600);
+            }
+        }
+    }
+    auto nb_strict =
+        amll_parser::parse_ttml_document(nested_bad_base_xml, {.strict_time_parsing = true});
+    CHECK(!nb_strict && nb_strict.error().code == amll_parser::ErrorCode::TimeParseError);
+
+    const std::string invalid_only_ruby_xml = R"(
+        <tt xmlns="http://www.w3.org/ns/ttml"
+            xmlns:tts="http://www.w3.org/ns/ttml#styling"
+            xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+            <body>
+                <p begin="1s" end="5s" itunes:key="IR">
+                    <span tts:ruby="container" begin="2.0s" end="2.8s">
+                        <span tts:ruby="base">字</span>
+                        <span tts:ruby="text">前<span begin="nope" end="1.8s">中</span>後</span>
+                    </span>
+                </p>
+            </body>
+        </tt>
+    )";
+    auto ir_lenient = amll_parser::parse_ttml_document(invalid_only_ruby_xml);
+    CHECK(ir_lenient.has_value());
+    if (ir_lenient) {
+        CHECK_EQ(ir_lenient->diagnostics.size(), std::size_t{1});
+        for (const auto& d : ir_lenient->diagnostics) {
+            CHECK(d.code == amll_parser::DiagnosticCode::InvalidTime);
+        }
+        const auto* ir = find_line(*ir_lenient, "IR");
+        CHECK(ir != nullptr && ir->words.size() == 1);
+        if (ir != nullptr && ir->words.size() == 1) {
+            CHECK_EQ(ir->words[0].start_time, 2000);
+            CHECK_EQ(ir->words[0].end_time, 2800);
+            CHECK_EQ(ir->words[0].ruby.size(), std::size_t{1});
+            if (ir->words[0].ruby.size() == 1) {
+                CHECK_STR_EQ(ir->words[0].ruby[0].text, "前中後");
+                CHECK_EQ(ir->words[0].ruby[0].start_time, 2000);
+                CHECK_EQ(ir->words[0].ruby[0].end_time, 2800);
+            }
+        }
+    }
+    auto ir_strict =
+        amll_parser::parse_ttml_document(invalid_only_ruby_xml, {.strict_time_parsing = true});
+    CHECK(!ir_strict && ir_strict.error().code == amll_parser::ErrorCode::TimeParseError);
 }
 
 void test_amll_meta_undeclared_prefix_compat() {
